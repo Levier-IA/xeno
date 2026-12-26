@@ -227,6 +227,87 @@ XENO_SP_HD uint8_t xeno_spear_quant2_rms_u8(float x, float inv_rms) {
     return 3u;
 }
 
+/* ============================================================================
+ * 7. SPEAR-KV-SAR Eviction Score & Closed-Loop DPCM8 Residual Codec
+ *    Provenance: bahira/superspear
+ *      - validation/kv_policy_generated.py : 4.5*S + A + R (zero transcendentals)
+ *      - include/usecases/spear_codec_4bit.h : DPCM8 predictor
+ *        pred = 0.994015f * (1.999945f * x1 - x2) + 0.000007f
+ * ========================================================================== */
+
+XENO_SP_HD float xeno_spear_kv_sar_score_f32(float S, float A, float R) {
+    return (4.5f * S) + (A + R);
+}
+
+XENO_SP_HD float xeno_spear_dpcm8_pred_f32(float x1, float x2) {
+    return (0.994015f * ((1.999945f * x1) - x2)) + 0.000007f;
+}
+
+XENO_SP_HD void xeno_spear_dpcm8_encode_f32(
+    const float *in,
+    int32_t     *q_res,
+    float       *seed_out,
+    size_t       n,
+    float        delta
+) {
+    const size_t k = 3u;
+    if (!in || !q_res || !seed_out) return;
+    if (n <= k || !(delta > 0.0f) || !isfinite(delta)) {
+        for (size_t i = 0u; i < n; ++i) {
+            seed_out[i] = in[i];
+            q_res[i] = 0;
+        }
+        return;
+    }
+    float hist[3];
+    for (size_t i = 0u; i < k; ++i) {
+        seed_out[i] = in[i];
+        q_res[i] = 0;
+        hist[k - 1u - i] = in[i];
+    }
+    const float inv_delta = 1.0f / delta;
+    for (size_t i = k; i < n; ++i) {
+        const float pred = xeno_spear_dpcm8_pred_f32(hist[0], hist[1]);
+        const float scaled = (in[i] - pred) * inv_delta;
+        const int32_t q = isfinite(scaled)
+            ? (int32_t)((scaled >= 0.0f) ? floorf(scaled + 0.5f) : ceilf(scaled - 0.5f))
+            : 0;
+        q_res[i] = q;
+        const float recon = pred + (float)q * delta;
+        hist[2] = hist[1];
+        hist[1] = hist[0];
+        hist[0] = recon;
+    }
+}
+
+XENO_SP_HD void xeno_spear_dpcm8_decode_f32(
+    const int32_t *q_res,
+    const float   *seed_in,
+    float         *out,
+    size_t         n,
+    float          delta
+) {
+    const size_t k = 3u;
+    if (!q_res || !seed_in || !out) return;
+    if (n <= k || !(delta > 0.0f) || !isfinite(delta)) {
+        for (size_t i = 0u; i < n; ++i) out[i] = seed_in[i];
+        return;
+    }
+    float hist[3];
+    for (size_t i = 0u; i < k; ++i) {
+        out[i] = seed_in[i];
+        hist[k - 1u - i] = seed_in[i];
+    }
+    for (size_t i = k; i < n; ++i) {
+        const float pred = xeno_spear_dpcm8_pred_f32(hist[0], hist[1]);
+        const float recon = pred + (float)q_res[i] * delta;
+        out[i] = recon;
+        hist[2] = hist[1];
+        hist[1] = hist[0];
+        hist[0] = recon;
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

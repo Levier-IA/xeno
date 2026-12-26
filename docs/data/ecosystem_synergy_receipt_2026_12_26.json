@@ -1,0 +1,242 @@
+{
+  "date": "2026-12-26",
+  "git_sha": "b9bf7c180330bc7a13c5c23d6a9b3d1d01d4b965",
+  "cpu": "x86_64",
+  "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+  "provenance_repos": {
+    "xeno": "b9bf7c1",
+    "xpv4-quantum-d128": "aeb6750",
+    "omega-inference": "8b4c178",
+    "superspear": "c5cf845",
+    "SpearVM": "3a98094"
+  },
+  "c_synergies": {
+    "exp1_s1_thermo_attn": [
+      {
+        "case": "clustered_peaked_beta24",
+        "N": 32768,
+        "Dk": 64,
+        "Dv": 32,
+        "beta": 24.0,
+        "oracle_ms": 1.8233,
+        "thermo_ms": 7.5395,
+        "speedup_x": 0.242,
+        "pages_opened": 103,
+        "pages_total": 512,
+        "prune_pct": 79.88,
+        "lnZ_err": 4.915e-05,
+        "lnZ_bracket": 9.832e-05,
+        "out_max_err": 1.797e-05,
+        "out_cert_bound": 0.0001131,
+        "contained": 1,
+        "certified": 1,
+        "verdict": "NO-GO"
+      },
+      {
+        "case": "clustered_moderate_beta8",
+        "N": 32768,
+        "Dk": 64,
+        "Dv": 32,
+        "beta": 8.0,
+        "oracle_ms": 1.4872,
+        "thermo_ms": 27.0626,
+        "speedup_x": 0.055,
+        "pages_opened": 509,
+        "pages_total": 512,
+        "prune_pct": 0.59,
+        "lnZ_err": 0.0004017,
+        "lnZ_bracket": 0.0008703,
+        "out_max_err": 8.465e-05,
+        "out_cert_bound": 0.000918,
+        "contained": 1,
+        "certified": 1,
+        "verdict": "NO-GO"
+      },
+      {
+        "case": "isotropic_adv_beta1",
+        "N": 32768,
+        "Dk": 64,
+        "Dv": 32,
+        "beta": 1.0,
+        "oracle_ms": 1.5897,
+        "thermo_ms": 26.9609,
+        "speedup_x": 0.059,
+        "pages_opened": 512,
+        "pages_total": 512,
+        "prune_pct": 0.0,
+        "lnZ_err": 1.776e-15,
+        "lnZ_bracket": 0.0,
+        "out_max_err": 7.459e-17,
+        "out_cert_bound": 0.0,
+        "contained": 1,
+        "certified": 1,
+        "verdict": "NO-GO"
+      }
+    ],
+    "exp2_s2_q2_h8_codec": {
+      "distributions": [
+        {
+          "dist": "gaussian",
+          "q2_spear_sqnr_db": 9.423,
+          "q2_spear_cos": 0.937629,
+          "q2_fwht_sqnr_db": 9.432,
+          "q2_fwht_cos": 0.935078,
+          "h8_fwht_sqnr_db": 10.081,
+          "h8_fwht_cos": 0.951087,
+          "h8_eq_fwht_cos": 0.946207,
+          "q4_spear_sqnr_db": 20.649,
+          "q4_spear_cos": 0.995271
+        },
+        {
+          "dist": "student_t3",
+          "q2_spear_sqnr_db": 5.798,
+          "q2_spear_cos": 0.850863,
+          "q2_fwht_sqnr_db": 9.452,
+          "q2_fwht_cos": 0.938682,
+          "h8_fwht_sqnr_db": 10.089,
+          "h8_fwht_cos": 0.947328,
+          "h8_eq_fwht_cos": 0.941275,
+          "q4_spear_sqnr_db": 19.083,
+          "q4_spear_cos": 0.992672
+        },
+        {
+          "dist": "outlier_weight_1pct_10x",
+          "q2_spear_sqnr_db": 3.861,
+          "q2_spear_cos": 0.789803,
+          "q2_fwht_sqnr_db": 9.669,
+          "q2_fwht_cos": 0.938657,
+          "h8_fwht_sqnr_db": 10.116,
+          "h8_fwht_cos": 0.936625,
+          "h8_eq_fwht_cos": 0.9641,
+          "q4_spear_sqnr_db": 17.821,
+          "q4_spear_cos": 0.990616
+        },
+        {
+          "dist": "outlier_act_weight_1pct_10x",
+          "q2_spear_sqnr_db": 3.965,
+          "q2_spear_cos": 0.814747,
+          "q2_fwht_sqnr_db": 9.66,
+          "q2_fwht_cos": 0.932479,
+          "h8_fwht_sqnr_db": 10.103,
+          "h8_fwht_cos": 0.938544,
+          "h8_eq_fwht_cos": 0.974577,
+          "q4_spear_sqnr_db": 17.884,
+          "q4_spear_cos": 0.989351
+        }
+      ],
+      "gemv_2048x1024": {
+        "h8_fwht_ms": 3.7055,
+        "f32_ms": 3.2126,
+        "speedup_vs_f32_x": 0.867,
+        "eff_fp16_bw_gbs": 1.13,
+        "bits_per_w": 2.25,
+        "ratio_vs_fp16": 0.140625
+      }
+    },
+    "exp3_s3_omega_dyadic": {
+      "V": 4096,
+      "D": 64,
+      "queries": 20,
+      "dyadic_vs_dequant_drift": 0,
+      "int8_vs_fp64_drift": 0,
+      "envelope_sampler": [
+        {
+          "temp": 0.5,
+          "draws": 64,
+          "exact_hits": 64,
+          "mean_evals": 64.0,
+          "evals_saved_pct": 98.44,
+          "env_ms": 1.6434,
+          "full_ms": 0.0481,
+          "speedup_x": 0.029,
+          "verdict": "GO"
+        },
+        {
+          "temp": 1.0,
+          "draws": 64,
+          "exact_hits": 64,
+          "mean_evals": 2244.5,
+          "evals_saved_pct": 45.2,
+          "env_ms": 67.9245,
+          "full_ms": 0.0552,
+          "speedup_x": 0.001,
+          "verdict": "NO-GO"
+        },
+        {
+          "temp": 2.0,
+          "draws": 64,
+          "exact_hits": 64,
+          "mean_evals": 3897.1,
+          "evals_saved_pct": 4.86,
+          "env_ms": 124.103,
+          "full_ms": 0.0612,
+          "speedup_x": 0.0,
+          "verdict": "NO-GO"
+        }
+      ]
+    },
+    "exp4_s4_dpcm8": {
+      "N": 4096,
+      "delta": 0.01,
+      "max_abs_err": 0.005,
+      "mse": 8.287e-06,
+      "snr_db": 48.28,
+      "res_var_ratio": 0.00439,
+      "zero_bin_pct": 8.33,
+      "fits_int8_pct": 100.0,
+      "verdict": "GO"
+    }
+  },
+  "cross_repo_spearvm_j10_histogram_softmax": [
+    {
+      "mode": "clustered_peaked_beta24",
+      "N": 32768,
+      "D": 64,
+      "B": 64,
+      "K": 32,
+      "beta": 24.0,
+      "j10_ms": 0.2244,
+      "survivors": 56,
+      "exp_evals": 1792,
+      "brute_exp_evals": 32768,
+      "exp_eval_reduction_x": 18.29
+    },
+    {
+      "mode": "clustered_moderate_beta8",
+      "N": 32768,
+      "D": 64,
+      "B": 64,
+      "K": 32,
+      "beta": 8.0,
+      "j10_ms": 0.1541,
+      "survivors": 64,
+      "exp_evals": 2048,
+      "brute_exp_evals": 32768,
+      "exp_eval_reduction_x": 16.0
+    },
+    {
+      "mode": "isotropic_adv_beta1",
+      "N": 32768,
+      "D": 64,
+      "B": 64,
+      "K": 32,
+      "beta": 1.0,
+      "j10_ms": 0.1656,
+      "survivors": 64,
+      "exp_evals": 2047,
+      "brute_exp_evals": 32768,
+      "exp_eval_reduction_x": 16.01
+    }
+  ],
+  "cross_repo_kv_eviction_causal_synthetic": {
+    "spear_sar": 38.969,
+    "h2o": 37.736,
+    "recency": 22.636,
+    "random": 16.824,
+    "oracle": 51.439,
+    "spear_minus_h2o_pts": 1.233,
+    "trials": 40,
+    "past_len": 384,
+    "keep": 64
+  }
+}
