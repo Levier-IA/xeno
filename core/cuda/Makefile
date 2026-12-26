@@ -2,7 +2,7 @@ NVCC ?= nvcc
 ARCH ?= sm_75
 NVCC_FLAGS ?= -O3 -arch=$(ARCH)
 
-all: libxeno_dp4a_exact.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d libxeno_xpv4_dp4a.so xeno_vocab_horizon xeno_vocab_horizon_2stage
+all: libxeno_dp4a_exact.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d libxeno_xpv4_dp4a.so xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda
 
 libxeno_dp4a_exact.so: xeno_dp4a_exact.cu
 	$(NVCC) $(NVCC_FLAGS) --shared -Xcompiler -fPIC $< -o $@
@@ -28,7 +28,19 @@ xeno_vocab_horizon: xeno_vocab_horizon.cu
 xeno_vocab_horizon_2stage: xeno_vocab_horizon_2stage.cu
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
+libxeno_deltanet_cuda.so: xeno_deltanet_cuda.cu
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 --shared -Xcompiler -fPIC $< -o $@
+
+bench_deltanet_cuda: xeno_deltanet_cuda.cu ../xeno_deltanet.h
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -DXENO_DN_CUDA_MAIN -I.. $< -o $@
+
+libxeno_mla_zipkv_cuda.so: xeno_mla_zipkv_cuda.cu
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 --shared -Xcompiler -fPIC $< -o $@
+
+bench_mla_zipkv_cuda: xeno_mla_zipkv_cuda.cu
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -DXENO_MLA_CUDA_MAIN -I. $< -o $@
+
 clean:
-	rm -f libxeno_dp4a_exact.so libxeno_xpv4_dp4a.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d xeno_vocab_horizon xeno_vocab_horizon_2stage
+	rm -f libxeno_dp4a_exact.so libxeno_xpv4_dp4a.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda
 
 .PHONY: all clean
