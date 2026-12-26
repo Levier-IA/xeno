@@ -67,6 +67,15 @@ from .deltanet import (
     rmsnorm_1pw,
     patch_qwen35_deltanet,
 )
+from .zipkv import (
+    XENO_FP8_E5M2,
+    XENO_FP8_E4M3,
+    SplitZipBf16Codec,
+    SplitZipFp8Codec,
+    AdaCodeBf16Codec,
+    ZipSlabKVCache,
+    zipkv_attend_nibble12,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -148,6 +157,13 @@ __all__ = [
     "deltanet_decode_step",
     "rmsnorm_1pw",
     "patch_qwen35_deltanet",
+    "XENO_FP8_E5M2",
+    "XENO_FP8_E4M3",
+    "SplitZipBf16Codec",
+    "SplitZipFp8Codec",
+    "AdaCodeBf16Codec",
+    "ZipSlabKVCache",
+    "zipkv_attend_nibble12",
     "lib",
     "native",
     "XenoInfLinear",
