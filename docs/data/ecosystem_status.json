@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-12-25",
+  "generated_at": "2026-12-26",
   "hub_repo": "bahira/xeno",
   "plan_doc": "docs/PLAN_SSS_TOP25_2026-12-16.md",
   "core_repos": [
@@ -10,7 +10,7 @@
       "url": "https://github.com/bahira/xeno",
       "primary_language": "C",
       "secondary_languages": ["CUDA", "Python", "Assembly"],
-      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + DS41-Fast lossless jewels, SimpleLoop C99/Python runtime (bf16_split3, LoopKV XOR-delta+v7), XenoPrefixKVCache (.xpkv), XENO-FRONTIER hybrid scaffold (#98), DGX Spark GB10 sm_121 NEON/CUDA receipts (27 claims), real WebGPU Top7 WGSL, and CUDA VocabHorizon & Holder KV kernels.",
+      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), FITQ 2.0, XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + DS41-Fast lossless jewels, SimpleLoop C99/Python runtime, XENO-FRONTIER (#98), GB10 sm_121 ULTRA-SPEED v2 Turbo (GO=25, 1412.9 GB/s Q4, 304.7 us b1_q4 lm_head) + CSA2 448+64 Q4-SPEAR (368 B/tok), T4 sm_75 v2 Turbo (335.45 tok/s), 5-repo synergies S1-S4 (Q2-H8-HADAMARD 10.12 dB, THERMO-ATTN-CERT, OMEGA-DYADIC, DPCM8/SAR), Q2-H8 CUDA (unverified_no_gpu), and 2x DGX Spark DeepSeek-V4.1 runbook.",
       "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all satellite repos.",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar E (v1.0/Adoption)",
       "status": "v1.0.0-rc"

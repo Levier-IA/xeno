@@ -576,6 +576,31 @@ footer a { color: var(--text-muted); }
   </div>
 </section>
 
+<section id="stack-2026-12-26">
+  <h2>GB10 <code>sm_121</code> ULTRA-SPEED v2, CSA2, Synergies S1&ndash;S4 &amp; Q2-H8 CUDA (2026-12-26)</h2>
+  <p class="sec-lead">Certified standalone GPU receipts on DGX Spark <code>GB10 sm_121</code> (<code>zero_copy = 0</code>, <code>Shmem</code> delta <code>0.00 MiB</code>) and Tesla T4 <code>sm_75</code>, plus 5-repo clean-room synergies <code>S1&ndash;S4</code> and the 2&times; DGX Spark <code>DeepSeek-V4.1-Flash</code> runbook.</p>
+  <div class="grid-3">
+    <div class="card">
+      <h3>GB10 <code>sm_121</code> ULTRA-SPEED v2 &amp; CSA2</h3>
+      <div class="pill-row"><span class="pill ok">GO=25 NO-GO=9 FAIL=0</span><span class="pill info">21/21 Invariants</span></div>
+      <p>PR #111 &amp; #112 (<code>f67ffe9</code>): 0-SMEM <code>__shfl_sync</code> LUT &amp; single-RMSNorm <code>b1_q4_us</code> <code>lm_head</code> (<code>304.669 us</code>, <code>893.66 GB/s</code>), <code>CSA2 448+64 Q4-SPEAR</code> (<code>368 B/tok</code>, <code>&minus;37.0%</code> UMA, <code>+7.2%</code> sparse). Honest <code>NO-GO</code> on lossless <code>SplitZip-FP8 E4M3</code> (<code>1.029&times;</code>).</p>
+      <p class="mono" style="color:var(--accent)">Q4: 1,412.92 GB/s &middot; Q2: 1,380.80 GB/s &middot; SwiGLU: 1,022.01 GB/s</p>
+    </div>
+    <div class="card">
+      <h3>T4 <code>sm_75</code> v2 Turbo &amp; Synergies S1&ndash;S4</h3>
+      <div class="pill-row"><span class="pill ok">T4 26/26 PASS</span><span class="pill purp">3953/3953 C99</span></div>
+      <p>Receipts (9)/(10) on <code>Qwen2.5-0.5B</code> <code>CUDAGraph</code> (<code>335.45 tok/s</code>, <code>9.421&times;</code>; <code>MAX-SPEED</code> <code>173.93 tok/s</code>, 100% greedy; raw PTQ <code>Q2</code> E2E <code>NO-GO</code>) + clean-room <code>S1 THERMO-ATTN-CERT</code>, <code>S2 Q2-H8-HADAMARD</code>, <code>S3 OMEGA-DYADIC</code> &amp; <code>S4 SPEAR-KV-SAR/DPCM8</code> (<code>48.28 dB</code>).</p>
+      <p class="mono" style="color:var(--accent-3)">Q2-H8: 2.25 b/w &middot; 10.08&ndash;10.12 dB &middot; cos 0.9746</p>
+    </div>
+    <div class="card">
+      <h3>Q2-H8 CUDA &amp; 2&times; DGX Spark Runbook</h3>
+      <div class="pill-row"><span class="pill warn">unverified_no_gpu</span><span class="pill ok">pytest 34/34</span></div>
+      <p><code>core/cuda/xeno_e8_cuda.cu</code> (<code>2.0 KiB</code> SMEM LUT, Block-64 warp-register <code>FWHT_64</code>) pending GB10 <code>sm_121</code> cert. Opt-in integration spec for <code>TensorFold v1.4.10</code> (<code>TP=2</code>): <a href="DGX_SPARK_2X_DSV41_AGENT_RUNBOOK.md">Agent Runbook</a> &middot; <a href="QWEN4_DEEPSEEK_V41_BOOSTS_2026-12-26.md">Boosts Plan</a>.</p>
+      <p class="mono" style="color:var(--accent-warn)">q2_h8_cuda_sm75 / sm121: pending GPU cert</p>
+    </div>
+  </div>
+</section>
+
 <section id="benchmarks">
   <h2>Measured &amp; Verified Telemetry</h2>
   <div class="grid-2">
@@ -611,6 +636,10 @@ footer a { color: var(--text-muted); }
         <li><a href="data/t4_ftq_vs_xeno_pareto_2026-12-17.json">t4_ftq_vs_xeno_pareto_2026-12-17.json</a></li>
         <li><a href="data/t4_v11_kv_bridge_ppl_2026-12-17.json">t4_v11_kv_bridge_ppl_2026-12-17.json</a></li>
         <li><a href="data/t4_v11_vh2stage_2026-12-17.json">t4_v11_vh2stage_2026-12-17.json</a></li>
+        <li><a href="data/gb10_breakthrough_receipt_2026_12_26.json">gb10_breakthrough_receipt_2026_12_26.json</a></li>
+        <li><a href="data/t4_breakthrough_receipt_2026_12_26.json">t4_breakthrough_receipt_2026_12_26.json</a></li>
+        <li><a href="data/ecosystem_synergy_receipt_2026_12_26.json">ecosystem_synergy_receipt_2026_12_26.json</a></li>
+        <li><a href="QWEN4_DEEPSEEK_V41_BOOSTS_2026-12-26.md">Qwen4 &amp; DeepSeek-V4.1 Boosts Plan</a> &middot; <a href="DGX_SPARK_2X_DSV41_AGENT_RUNBOOK.md">2&times; DGX Spark Runbook</a></li>
         <li><a href="t4_v5_showcase.html">T4 v5 Interactive Showcase</a> &middot; <a href="portal/index.html">Portal Subpages</a></li>
       </ul>
     </div>
