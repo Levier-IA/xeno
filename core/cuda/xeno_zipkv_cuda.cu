@@ -6,14 +6,14 @@
  *
  * STATUS:
  *   - v1 + v2 kernels: verified_t4_sm75 (Tesla T4, driver 580.82.07,
- *     15360 MiB, cc=7.5, git_sha 03b1d9d24e89654c701e1e850cd52754e642d13e,
+ *     15360 MiB, cc=7.5, git_sha 88ae98c3cee85daea1146288aab727c4ac2772e7,
  *     receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
- *     sha256 ef392d1b0ab238a32e2f5dc2e250790cb1ace338d315ef2fb84aa889dd2a5650):
- *     SplitZip BF16 v1 67.903 GB/s enc / 71.306 GB/s dec (memcmp == 0),
- *     SplitZip BF16 v2 vec8 115.688 GB/s dec (1.62x vs v1, memcmp == 0),
- *     SplitZip FP8 E5M2 81.200 GB/s dec (memcmp == 0),
- *     Nibble-12b 4K d=128 attend v1 1-warp 5088.34 us (err = 1.043e-07),
- *     v2 Split-K (32 CTAs x 4 warps) 45.36 us (112.19x vs v1, max_abs_err = 5.588e-09).
+ *     sha256 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432):
+ *     SplitZip BF16 v1 76.902 GB/s enc / 75.995 GB/s dec (memcmp == 0),
+ *     SplitZip BF16 v2 vec8 115.473 GB/s dec (1.52x vs v1, memcmp == 0),
+ *     SplitZip FP8 E5M2 84.372 GB/s dec (memcmp == 0),
+ *     Nibble-12b 4K d=128 attend v1 1-warp 4925.44 us (err = 1.043e-07),
+ *     v2 Split-K (32 CTAs x 4 warps) 45.40 us (108.49x vs v1, max_abs_err = 5.588e-09).
  *   - gb10_sm121: unverified_no_gpu
  *
  * DGX Spark (GB10 sm_121) constraints:

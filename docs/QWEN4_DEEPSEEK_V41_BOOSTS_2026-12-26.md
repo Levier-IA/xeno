@@ -2,7 +2,7 @@
 
 Date : `2026-12-26` · Licence : `MIT` · Base runtime : **`TensorFold v1.4.10`** (`32e087d24c`, Zig `0.17.0`, fatbins embarqués `sm_80`/`sm_86`/`sm_110`/`sm_120`/`sm_121`, fork `bahira/TensorFold` synchronisé sur `f9c6254e`) · Cibles : **Tesla T4 (`sm_75`)** & **DGX Spark GB10 (`sm_121`)**
 
-> **Statut d'honnêteté :** Les noyaux CUDA XENO v1/v2 + Full-Stack v3 (`xeno_zipkv_cuda.cu`, `xeno_zipkv_cuda_bridge.cu`) sont **`verified_t4_sm75`** ([`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json), `git_sha: 03b1d9d`). Les mesures historiques `Levier-IA/Qwen4-35B-XENO-DGX-Spark` (`448.75 tok/s @ x8`, `40.3 s` boot, `75.45 GB`) ont été capturées sur `TensorFold 1.3.8`. Les **deux nouveaux noyaux CUDA** ([`core/cuda/xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu) et [`core/cuda/xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu)) ainsi que le dispatch v4 (`xeno_cuda_attend_gqa_splitk_vec_f16`) ont été écrits sur une VM CPU-only et restent explicitement **`unverified_no_gpu`** jusqu'à réception d'un receipt matériel T4 (`Cell 4c` du Colab) ou GB10 (`sm_121`).
+> **Statut d'honnêteté :** Les noyaux CUDA XENO v1/v2, Full-Stack v4 (`xeno_cuda_attend_gqa_splitk_vec_f16` + auto-gate `Vocab-Horizon`), [`core/cuda/xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu) et [`core/cuda/xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu) sont tous **`verified_t4_sm75`** (**`18/18` PASS**, [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json), `git_sha: 88ae98c`, `sha256: 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432`). Les mesures historiques `Levier-IA/Qwen4-35B-XENO-DGX-Spark` (`448.75 tok/s @ x8`, `40.3 s` boot, `75.45 GB`) ont été capturées sur `TensorFold 1.3.8`. **`GB10 sm_121`** reste explicitement **`unverified_no_gpu`** jusqu'à réception d'un receipt matériel DGX Spark.
 
 ---
 
@@ -27,9 +27,9 @@ Depuis `v1.4.10` (`ashhart/TensorFold`, 152 PRs depuis `v1.4.9`, migration Zig `
 ### Valeur incrémentale XENO au-dessus de `TensorFold v1.4.10`
 
 1. **`XNT1 mode 3 (v7e4)`** (`-33.6%` BF16 lossless, `40.3 s` boot) & **`XNF8` Engram** (`-36.81 GB`, `11.87×` MT NEON) + **`O_TMPFILE`** (`-97.5%` Shmem).
-2. **Décodage GPU sans perte fusionné en registres dans l'attention CUDA (`SplitZip-12b` BF16 & `FP8 E5M2`)** : largeur fixe à accès aléatoire côté GPU (vs Huffman host-only de `kv_compress_lossless`), et **`c_KV` BF16 strictement sans perte (`memcmp == 0`, `0.75×` `c_KV` / `0.778×` combiné + `G_TILE=8`)** (vs quantification lossy FP8 E4M3 de `dsv41/kv_glue.cu`), plus `FP8 E5M2` lossless (`81.20 GB/s` vérifié T4).
+2. **Décodage GPU sans perte fusionné en registres dans l'attention CUDA (`SplitZip-12b` BF16 & `FP8 E5M2`)** : largeur fixe à accès aléatoire côté GPU (vs Huffman host-only de `kv_compress_lossless`), et **`c_KV` BF16 strictement sans perte (`memcmp == 0`, `0.75041×` `c_KV` / `0.77814×` combiné + `G_TILE=8`, `max_abs_err = 0.0`)** (vs quantification lossy FP8 E4M3 de `dsv41/kv_glue.cu`), plus `FP8 E5M2` lossless (`84.372 GB/s` vérifié T4).
 3. **Boîtes englobantes sound `576-d` (`PAGE=16`, `0` violations)** & élagage sub-page Higham (`core/xeno_ds41_jewels.h`) pour contextes `128K–1M`.
-4. **`DeltaNetStateVault` XOR-delta GPU auto-inverse** (`xeno_cuda_deltanet_state_xor_u32`) pour diffs compacts `.tfsnap` / COW (`xeno_deltanet_cuda.cu` reste une référence standalone MIT C-ABI / PyTorch et **ne remplace pas** `qwen4_gdn.cu` dans `TensorFold v1.4.10`).
+4. **`DeltaNetStateVault` XOR-delta GPU auto-inverse** (`xeno_cuda_deltanet_state_xor_u32`, `0` diffs vérifié T4) pour diffs compacts `.tfsnap` / COW (`xeno_deltanet_cuda.cu` reste une référence standalone MIT C-ABI / PyTorch et **ne remplace pas** `qwen4_gdn.cu` dans `TensorFold v1.4.10`).
 5. **`DS41 Jewels`** (`MoE-TETRIS`, `Dinkelbach Dynamic-K`, `Higham`).
 
 ---
@@ -40,16 +40,16 @@ Depuis `v1.4.10` (`ashhart/TensorFold`, 152 PRs depuis `v1.4.9`, migration Zig `
 | :--- | :--- | :--- | :--- |
 | **`XNT1 mode 3 v7e4` (poids sans perte)** | **Déjà en prod** (receipt historique `1.3.8` : `75.45 GB`, `-33.6%`, `40.3 s` boot, `448.75 tok/s @ x8`, `512K` ctx, `47.4 GiB` KV pool) | **Déjà en prod** (`One-Spark` `75.17 tok/s @ C=4`, `2× Sparks TP=2` `97.55 tok/s @ C=4`) | En prod (repos `Levier-IA/*`) |
 | **`XNF8` Engram + `O_TMPFILE`** | N/A (pas d'Engram) | **Déjà en prod** (`-36.81 GB` / `11.87×` MT NEON, `-97.5%` Shmem) | En prod (repos `Levier-IA/*`) |
-| **`GatedDeltaNet` `verify_chunk` CUDA** | **Natif dans `v1.4.10`** (`qwen4_gdn.cu` + `qwen4_gdn_m1.cuh`) ; XENO fournit une référence standalone MIT C-ABI / PyTorch (`1` read + `1` write HBM sur `K` tokens) | N/A (pas de couches DeltaNet) | Natif `v1.4.10` / ref XENO **`unverified_no_gpu`** ([`xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu)) |
-| **`DeltaNetStateVault` XOR-delta GPU** | **Fort ROI** (diffs bit-exact auto-inverses pour `.tfsnap` / COW / rollback spéculatif `MTP + DFlash2`) | N/A | **`unverified_no_gpu`** (`xeno_cuda_deltanet_state_xor_u32`) |
-| **Absorbed MLA `c_KV` `SplitZip-12b` + `G_TILE=8` Split-K** | N/A (GQA standard) | **Très fort ROI** (`BF16 memcmp == 0`, `0.75×` `c_KV` / `0.778×` combiné, `1` lecture partagée entre `8` têtes `Hq`) — complément sans perte au chemin FP8 E4M3 de `dsv41/kv_glue.cu` | CPU vérifié (`test_mla_zipkv_ref.py`), CUDA **`unverified_no_gpu`** ([`xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu)) |
-| **Boîtes englobantes combinées `576-d` (`PAGE=16`)** | — (sur GQA via `xeno_zipkv_cuda_bridge.cu`, `0` violations T4) | **Fort ROI long contexte (`128K–1M`)** (couvre `c_KV[512] || k_pe[64]`, élague uniquement si toutes les têtes actives du tile respectent le cutoff + `l_run > 0`) | CPU vérifié (`0` violations), CUDA **`unverified_no_gpu`** |
-| **GQA `SplitZip-12b` + `attend_auto()` (`per-Hq` vec / `shared-Hkv` vec)** | **Fort ROI** sur les couches GQA (`64K–512K`, `−25%` VRAM KV lossless fusionné GPU, **jusqu'à `2.90×` `B=1` E2E T4 Graph** sur `Qwen2.5-0.5B`) | Remplacé par MLA `c_KV` ci-dessus | v3 **`verified_t4_sm75`**, v4 `per_hq_vec` **`unverified_no_gpu`** |
-| **`CUDAGraph` (`stream_ptr` + `d_cur_seq`)** | **Natif `v1.4.10`** (`M=1` 0-ULP) + noyaux XENO stream-explicites | **Oui** (`append_ckv` + incrément `d_cur_seq` dans un noyau 1-thread race-free + `attend_splitk`) | Architecture appliquée à tous les nouveaux noyaux |
+| **`GatedDeltaNet` `verify_chunk` CUDA** | **Natif dans `v1.4.10`** (`qwen4_gdn.cu` + `qwen4_gdn_m1.cuh`) ; réf XENO standalone **`2.337×–3.667×`** sur T4 (`K=4..16`, `320.4–560.6 GB/s`, `err <= 3.13e-07`) | N/A (pas de couches DeltaNet) | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` ([`xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu)) |
+| **`DeltaNetStateVault` XOR-delta GPU** | **Fort ROI** (diffs bit-exact auto-inverses `0` diffs T4 pour `.tfsnap` / COW / rollback spéculatif `MTP + DFlash2`) | N/A | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` |
+| **Absorbed MLA `c_KV` `SplitZip-12b` + `G_TILE=8` Split-K** | N/A (GQA standard) | **Très fort ROI** (`memcmp == 0`, `0.75041×` `c_KV` / `0.77814×` combiné, `max_abs_err = 0.0`, **`0.9995×–1.0153×`** vs dense BF16 `G_TILE=8`) | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` ([`xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu)) |
+| **Boîtes englobantes combinées `576-d` (`PAGE=16`)** | — (sur GQA via `xeno_zipkv_cuda_bridge.cu`, `0` violations T4) | **Fort ROI long contexte (`128K–1M`)** (`0` violations T4 ; `0.0%` élagué sur données isotropes) | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` |
+| **GQA `SplitZip-12b` + `attend_auto()` (`per-Hq` vec / `shared-Hkv` vec)** | **Fort ROI** sur les couches GQA (`64K–512K`, `−25%` VRAM KV lossless fusionné GPU, **`3.01×–3.41×` `B=1` & `2.75×` `B=8` E2E T4 Graph v4**) | Remplacé par MLA `c_KV` ci-dessus | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` |
+| **`CUDAGraph` (`stream_ptr` + `d_cur_seq`)** | **Natif `v1.4.10`** (`M=1` 0-ULP) + noyaux XENO stream-explicites | **Oui** (`append_ckv` + incrément `d_cur_seq` dans un noyau 1-thread race-free + `attend_splitk`) | Vérifié T4 |
 | **`DFlash2` / `MTP` exact tree** | **Natif `v1.4.10`** (`qwen4_dflash2.cu`) + réf C99 XENO | **Fort ROI** (`C=1` combiné avec `mtp-native` déjà présent dans le shard) | C99 CPU vérifié ([`core/xeno_dflash_tree.h`](../core/xeno_dflash_tree.h)) ; port CUDA DS4.1 à planifier |
 | **`DS41 Jewels` (`MoE-TETRIS`, `Dinkelbach Dynamic-K`, `Higham`)** | Partiel (`Dinkelbach Dynamic-K` sur MoE/spec) | **Fort ROI** (union d'affinité MoE 384-bit + Dynamic-K causal + pruning sub-page certifié) | C99 CPU vérifié ([`core/xeno_ds41_jewels.h`](../core/xeno_ds41_jewels.h)) ; port CUDA à planifier |
-| **`Vocab-Horizon` 1-stage L2-ball (`TILE=64`)** | **Auto-gaté / Exclu par défaut** | **Auto-gaté / Exclu par défaut** | **T4 Receipt `(4)`** : seulement `1.6%–1.83%` élagué (`0.725×` `B=1`, `0.096×` `B=8` vs cuBLAS FP16) |
-| **`Holder-KV` cutoff fixe `20.0`** | **Désactivé par défaut** (`cutoff=0` exact) | **Configurable** (ex. `14.0` sur long ctx) | **T4 Receipt `(4)`** : `0.0%` élagué à `512–4096` tokens |
+| **`Vocab-Horizon` 1-stage L2-ball (`TILE=64`)** | **Auto-gaté / Exclu par défaut** | **Auto-gaté / Exclu par défaut** | **T4 Receipt `(6)`** : `1.60%–1.63%` élagué (`0.744×` `B=1`, `0.096×` `B=8` vs cuBLAS FP16) |
+| **`Holder-KV` cutoff fixe `20.0`** | **Désactivé par défaut** (`cutoff=0` exact) | **Configurable** (ex. `14.0` sur long ctx) | **T4 Receipt `(6)`** : `0.0%` élagué sur données isotropes |
 | **`cudaHostRegisterMapped` (zero-copy)** | **INTERDIT (`zero_copy = 0`)** | **INTERDIT (`zero_copy = 0`)** | Contrainte matérielle DGX Spark GB10 |
 
 ---
@@ -60,98 +60,22 @@ Depuis `v1.4.10` (`ashhart/TensorFold`, 152 PRs depuis `v1.4.9`, migration Zig `
 
 Référence standalone MIT C-ABI / PyTorch à parité mathématique exacte avec [`core/xeno_deltanet.h`](../core/xeno_deltanet.h) (`Qwen3_5GatedDeltaNet` + `Qwen3_5RMSNorm(1+w)`). *(Dans `TensorFold v1.4.10`, le chemin de production reste `zig/kernels/cuda/qwen4_gdn.cu` + `qwen4_gdn_m1.cuh`.)*
 
-- **`xeno_dn_conv1d_silu_chunk_kernel`** : `grid=((D_conv + 255) / 256, B)`, `block=256`. Chemin rapide registres pour `L_conv <= 8` (1 read + 1 write `conv_state` sur `K` tokens), fallback générique pour `L_conv > 8`.
-- **`xeno_dn_verify_chunk_reg_kernel<DK_FIXED>`** (`DK_FIXED ∈ {64, 128}`, `Dv <= 128`) : `grid=(Hv, B)`, `block=128` (4 warps).
-  - Chaque thread `j` charge la colonne `j` de `S_h[DK_FIXED, Dv]` **une seule fois** dans `float s_col[DK_FIXED]`.
-  - Sur tous les `K` tokens spéculatifs/MTP : normalisation L2 (`eps=1e-6`), `q *= 1/sqrt(Dk)`, `beta = sigmoid(b)`, `decay = exp(-exp(A_log) * softplus(a + dt_bias))`, Pass 1 (`kv_mem = S^T k`) + Pass 2 (`S = decay * S + k delta^T`, `o_raw = S^T q`) **100% en registres** (`K×` moins de trafic HBM d'état), puis `RMSNormGated` (`norm(o_raw) * norm_w * silu(z)`).
-  - Mémoire partagée statique : **`< 1.2 KiB`** (sûr sur `sm_75` 48 KiB et `sm_121`).
-- **`xeno_dn_verify_chunk_generic_kernel`** : fallback pour `(Dk, Dv)` arbitraires dans `48 KiB` SMEM.
-- **`xeno_dn_rmsnorm_1pw_kernel`** : `norm(x) * (1.0f + w)` (`grid=(rows)`, `block=256`).
-- **`xeno_dn_state_xor_u32_kernel`** : XOR-delta GPU auto-inverse pour `DeltaNetStateVault` (et diffs compacts `.tfsnap` / COW).
-
-**ABI C (`extern "C"`, zéro `cudaMalloc` interne, `stream_ptr` explicite) :**
-
-```c
-int xeno_cuda_deltanet_rmsnorm_1pw_f32(
-    const float *d_x, const float *d_weight,
-    uint32_t rows, uint32_t d, float eps,
-    float *d_out, void *stream_ptr);
-
-int xeno_cuda_deltanet_verify_chunk_f32(
-    const float *d_mixed_qkv, float *d_conv_state, const float *d_conv_w,
-    const float *d_a_in, const float *d_b_in,
-    const float *d_A_log, const float *d_dt_bias,
-    const float *d_z_in, const float *d_norm_w, float norm_eps,
-    float *d_rec_state, float *d_out, float *d_qkv_act_ws,
-    uint32_t B, uint32_t K, uint32_t Hk, uint32_t Hv,
-    uint32_t Dk, uint32_t Dv, uint32_t L_conv, void *stream_ptr);
-
-int xeno_cuda_deltanet_state_xor_u32(
-    const uint32_t *d_base, const uint32_t *d_cur,
-    uint32_t *d_out, size_t n, void *stream_ptr);
-```
-
-Empreinte Qwen4-35B-A3B testée dans le harnais (`B=1, Hk=16, Hv=32, Dk=128, Dv=128, L_conv=4, D_conv=8192`) :
-- `rec_state` : `32 × 128 × 128 × 4 B = 2.00 MiB/couche` (`K=8` séquentiel lit+écrit `32 MiB/couche` vs **`4 MiB/couche` fusionné**, soit **`8×`** moins de trafic HBM d'état).
-
----
+- **`xeno_dn_conv1d_silu_chunk_kernel`** : `grid=((D_conv + 255) / 256, B)`, `block=256`. Chemin rapide registres pour `L_conv <= 8`, fallback générique pour `L_conv > 8`.
+- **`xeno_dn_verify_chunk_reg_kernel<DK_FIXED>`** (`DK_FIXED ∈ {64, 128}`, `Dv <= 128`) : `grid=(Hv, B)`, `block=128` (4 warps). Colonne `j` de `S_h[DK_FIXED, Dv]` résidente en registres sur tous les `K` tokens (`1` read + `1` write HBM d'état par chunk, `< 1.2 KiB` SMEM statique).
+- **`xeno_dn_verify_chunk_generic_kernel`**, **`xeno_dn_rmsnorm_1pw_kernel`**, **`xeno_dn_state_xor_u32_kernel`**.
 
 ### B. DeepSeek-V4.1-Flash — [`core/cuda/xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu)
 
 Optimisé pour le cache **MLA absorbé** (`Hkv = 1`, `c_KV` `d_c = 512` BF16 + `k_pe` `d_rope = 64` BF16) en complément **strictement sans perte (`memcmp == 0`)** du chemin FP8 E4M3 de `TensorFold v1.4.10` (`dsv41/kv_glue.cu`) :
 
-- **Empreinte par token** :
-  - Brut BF16 : `512 × 2 B + 64 × 2 B = 1,152 B/token`.
-  - XENO SplitZip-12b : `256 B (codes 4-bit) + 512 B (sign+mantissa) + 128 B (k_pe brut) = 896 B/token` (+ escapes rares `< 0.2%`, `5 B/escape`) → **`~0.75×` sur `c_KV`**, **`~0.778×` combiné** (**`-22.2%` mémoire KV sans perte, `memcmp == 0`**).
-  - *Exemple `1M` tokens / couche (1 batch)* : `1.152 GB → 0.896 GB` (`-256 MB/couche`).
-- **`xeno_mla_append_ckv_bf16_kernel`** : `grid=(B)`, `block=128` (4 warps).
-  - Écrit `codes` (`256 B/tok`), `sm` (`512 B/tok`) et `k_pe` (`128 B/tok`).
-  - Émet les escapes rares `c == 15` en **ordre strictement croissant** sans aucun `atomicAdd` global (`__ballot_sync` + `__popc` + prefix-sum partagé 4 warps).
-  - Maintient optionnellement les boîtes FP32 combinées `576-d` (`[0..511]=c_KV`, `[512..575]=k_pe`) par page (`PAGE=16`).
-  - Incrément de `d_cur_seq` isolé dans **`xeno_mla_inc_cur_seq_kernel<<<1, 1>>>`** (zéro race condition si `B > 1`, compatible `CUDAGraph`).
-- **`xeno_mla_attend_absorbed_splitk_kernel`** : `grid=(num_splits, (Hq + 7) / 8, B)`, `block=128` (4 warps).
-  - **Shared-Latent `G_TILE = 8`** : charge `uint16_t` (`codes`, 2 B) + `uint32_t` (`sm`, 4 B) et décompresse `c_KV[t]` **1 fois pour 8 têtes de requête**.
-  - Chaque thread détient `4` dimensions (`d0 = tid * 4`), `qn[8][4]` et `o_acc[8][4]` en registres (`64` registres), `s_qpe[8][64]` (`2 KiB` SMEM). Total SMEM **`< 3 KiB`**.
-  - Élagage page-box optionnel (`holder_cutoff > 0.0f`) : ne saute une page complète (`16` tokens) que si **toutes** les têtes actives du tile vérifient `ub_g + slack < m_run[g] - holder_cutoff` et `l_run[g] > 0.0f`.
-- **`xeno_mla_attend_reduce_kernel`** : combinaison log-sum-exp exacte entre splits.
-
-**ABI C (`extern "C"`, zéro `cudaMalloc` interne, `stream_ptr` explicite) :**
-
-```c
-int xeno_cuda_mla_append_ckv_bf16(
-    const uint16_t *d_in_ckv, const uint16_t *d_in_kpe,
-    uint32_t n_new, int32_t *d_cur_seq, uint32_t t_start_val, int update_cur_seq,
-    uint32_t max_seq, const uint8_t *d_exp_to_code,
-    uint8_t *d_codes, uint8_t *d_sm, uint16_t *d_kpe_cache,
-    uint32_t *d_esc_pos, uint8_t *d_esc_exp, uint32_t *d_esc_cnt,
-    uint32_t *d_esc_overflow, uint32_t esc_cap,
-    float *d_box_lo, float *d_box_hi, uint32_t B, void *stream_ptr);
-
-int xeno_cuda_mla_decode_ckv_bf16(
-    const uint8_t *d_codes, const uint8_t *d_sm,
-    const uint32_t *d_esc_pos, const uint8_t *d_esc_exp, const uint32_t *d_esc_cnt,
-    uint32_t esc_cap, const uint8_t *d_c2e,
-    uint32_t B, uint32_t max_seq, uint32_t n_tokens,
-    uint16_t *d_out_ckv, void *stream_ptr);
-
-int xeno_cuda_mla_attend_splitk_f32(
-    const float *d_q_nope, const float *d_q_pe,
-    const uint8_t *d_codes, const uint8_t *d_sm, const uint16_t *d_kpe_cache,
-    const uint32_t *d_esc_pos, const uint8_t *d_esc_exp, const uint32_t *d_esc_cnt,
-    uint32_t esc_cap, const uint8_t *d_c2e,
-    const float *d_box_lo, const float *d_box_hi, uint32_t *d_pages_pruned,
-    const int32_t *d_cur_seq, uint32_t seq_len_val, uint32_t max_seq,
-    uint32_t B, uint32_t Hq, uint32_t num_splits,
-    float scale, float holder_cutoff,
-    float *d_part_o, float *d_part_m, float *d_part_l,
-    float *d_out, void *stream_ptr);
-```
+- **`1,152 B → 896 B/token`** (+ escapes rares `< 0.2%`, `5 B/escape`) → **`0.75041×` sur `c_KV`**, **`0.77814×` combiné** (`-256 MB/couche` à `1M` tokens).
+- **`xeno_mla_append_ckv_bf16_kernel`** : escapes strictement croissants sans `atomicAdd` global (`__ballot_sync` + `__popc` + prefix-sum partagé 4 warps), boîtes FP32 `576-d` (`PAGE=16`), incrément `d_cur_seq` isolé dans `xeno_mla_inc_cur_seq_kernel<<<1, 1>>>`.
+- **`xeno_mla_attend_absorbed_splitk_kernel`** : `G_TILE = 8` partagé (`1` décompression `c_KV` pour `8` têtes `Hq`, `< 3 KiB` SMEM), pruning page-box actif uniquement si toutes les têtes actives du tile respectent le cutoff + `l_run > 0.0f`.
+- **`xeno_mla_attend_reduce_kernel`** : combinaison log-sum-exp exacte.
 
 ---
 
 ## 3. Installation `TensorFold v1.4.10`, compilation & intégration (`sm_75` / `sm_121`)
-
-### `TensorFold v1.4.10` (zero-Myelin par défaut, fork `bahira/TensorFold` synchronisé sur `v1.4.10`)
 
 ```bash
 # Release Linux ARM64 (DGX Spark GB10 sm_121) — zero-Myelin par défaut
@@ -166,45 +90,58 @@ tar -xzf tensorfold-$V-$PLATFORM.tar.gz
 zig build test-kv-compress-lossless-host
 zig build dsv41-serve -Doptimize=ReleaseSafe \
   -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc -Dsm=121
-```
 
-*(Note : l'édition opt-in `-myelin` se sélectionne uniquement via `install.sh --with-myelin` ou l'archive `-myelin.tar.gz`.)*
-
-### Compilation standalone & bibliothèques partagées XENO CUDA
-
-```bash
-# Tesla T4 (sm_75) — remplacer ARCH=sm_121 sur DGX Spark GB10
+# Noyaux CUDA XENO (remplacer ARCH=sm_75 par ARCH=sm_121 sur DGX Spark GB10)
 make -C core/cuda ARCH=sm_75 \
   libxeno_deltanet_cuda.so bench_deltanet_cuda \
   libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda
-
-# Ou directement via nvcc :
-nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_DN_CUDA_MAIN -Icore \
-  core/cuda/xeno_deltanet_cuda.cu -o /tmp/bench_deltanet_t4
-/tmp/bench_deltanet_t4 | tee /tmp/t4_deltanet_cuda.json
-
-nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MLA_CUDA_MAIN -Icore/cuda \
-  core/cuda/xeno_mla_zipkv_cuda.cu -o /tmp/bench_mla_zipkv_t4
-/tmp/bench_mla_zipkv_t4 | tee /tmp/t4_mla_zipkv_cuda.json
 ```
 
 ### Checklist d'intégration TensorFold `v1.4.10` (`sm_121`)
-
-1. **Zéro zero-copy** : allouer `d_codes`, `d_sm`, `d_kpe_cache`, `d_esc_*`, `d_box_*`, `d_qkv_act_ws`, `d_part_*` via `cudaMalloc` borné uniquement.
-2. **Capture `CUDAGraph`** : toujours transmettre `stream_ptr` explicite et `d_cur_seq` (device `int32[1]`).
-3. **Qwen4-35B-A3B** : conserver `qwen4_gdn.cu` + `qwen4_gdn_m1.cuh` natifs de `v1.4.10` ; évaluer `xeno_cuda_deltanet_state_xor_u32` pour diffs compacts `.tfsnap` / COW et `SplitZip-12b` fusionné sur les couches GQA (`64K–512K`).
-4. **DeepSeek-V4.1-Flash** : calibrer le codebook top-15 exposants par couche pour le mode BF16 **strictement sans perte** (`xeno_mla_zipkv_cuda.cu`), activer `d_box_lo/hi` à partir de `T >= 16K`, et garder `holder_cutoff = 0.0` (exact) par défaut sur court contexte.
-5. **Validation obligatoire avant prod** : archiver un receipt JSON GB10 (`sm_121`) dans `docs/data/` avant de retirer le tag `unverified_no_gpu`.
+1. **Zéro zero-copy** : `cudaMalloc` borné uniquement (jamais `cudaHostRegisterMapped`).
+2. **Capture `CUDAGraph`** : transmettre `stream_ptr` explicite et `d_cur_seq` (device `int32[1]`).
+3. **Qwen4-35B-A3B** : conserver `qwen4_gdn.cu` + `qwen4_gdn_m1.cuh` natifs de `v1.4.10` ; évaluer `xeno_cuda_deltanet_state_xor_u32` pour diffs `.tfsnap` / COW et `SplitZip-12b` fusionné sur les couches GQA (`64K–512K`).
+4. **DeepSeek-V4.1-Flash** : calibrer le codebook top-15 exposants par couche pour le mode BF16 **strictement sans perte** (`xeno_mla_zipkv_cuda.cu`), activer `d_box_lo/hi` à partir de `T >= 16K`, et garder `holder_cutoff = 0.0` par défaut sur court contexte.
+5. **Validation GB10 obligatoire** : archiver un receipt JSON `sm_121` dans `docs/data/` avant de retirer le tag `unverified_no_gpu` pour GB10.
 
 ---
 
-## 4. Résultats & Statut de Vérification
+## 4. Résultats mesurés sur Tesla T4 (`sm_75`, Receipt `(6)` `88ae98c`, `18/18` PASS)
 
-| Composant | Preuve actuelle | Statut |
+Archive : [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json) · `sha256: 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432` · `Tesla T4, driver 580.82.07, 15360 MiB, cc=7.5` · `PyTorch 2.14.1+cu130`.
+
+### A. Qwen4-35B-A3B `GatedDeltaNet` (`B=1, Hk=16, Hv=32, Dk=128, Dv=128, L_conv=4, D_conv=8192`)
+| `K` | Seq (`us`) | Fused (`us`) | Speedup (`×`) | Eff. Seq State BW (`GB/s`) | `max_abs_err_out` | `max_abs_err_state` |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1` | `30.597` | `30.597` | `1.0000×` | `137.082` | `2.086e-07` | `7.451e-09` |
+| `4` | `122.348` | `52.359` | **`2.3367×`** | `320.426` | `2.533e-07` | `1.211e-08` |
+| `8` | `245.309` | `81.985` | **`2.9921×`** | `409.277` | `3.129e-07` | `8.382e-09` |
+| `16` | `438.952` | `119.719` | **`3.6665×`** | `560.553` | `2.384e-07` | `7.451e-09` |
+
+*(`state_xor_rc = 0`, `state_xor_diffs = 0`.)*
+
+### B. DeepSeek-V4.1 Absorbed MLA `c_KV` SplitZip-12b (`d_c=512, d_rope=64, G_TILE=8`)
+| `Hq`, `T`, `splits` | `c_KV` / Comb. Ratio | `memcmp_zero` / `ovf` / `box_v` | Dense BF16 (`us`) | XENO Exact (`us`, `×`, `err`) | XENO B&B `14.0` (`us`, prn, `err`) |
+|---|---|---|---:|---:|---:|
+| `32, 4096, 32` | `0.75041 / 0.77814` | `true / false / 0` | `1568.082` | `1568.834` (`0.9995×`, **`0.0`**) | `1568.098` (`0.0%`, **`0.0`**) |
+| `32, 16384, 64` | `0.75041 / 0.77814` | `true / false / 0` | `13016.437` | **`12879.462`** (**`1.0106×`**, **`0.0`**) | `13156.347` (`0.0%`, **`0.0`**) |
+| `128, 4096, 32` | `0.75042 / 0.77815` | `true / false / 0` | `12820.785` | **`12626.968`** (**`1.0153×`**, **`0.0`**) | `12993.725` (`0.0%`, **`0.0`**) |
+
+### C. Full-Stack T4 v4 `Qwen2.5-0.5B-Instruct` (`auto_gqa_vec` + `auto_gated_vh` + `CUDAGraph`)
+| Config (`B`, `P`, `gen`) | SDPA (`tok/s`) | **Graph v4 (`tok/s`, `×`, match)** | KV Ratio | Peak VRAM (Graph vs SDPA) |
+|---|---:|---:|---:|---:|
+| `B=1, P=512, +63` | `36.38` | **`124.17`** (**`3.413×`**, `64/64`) | `0.7512` | **`992.5 vs 1114.0 MB`** (`-121.5 MB`) |
+| `B=1, P=2048, +63` | `37.11` | **`113.67`** (**`3.063×`**, `64/64`) | `0.7512` | **`1040.2 vs 1596.8 MB`** (`-556.6 MB`) |
+| `B=1, P=4096, +63` | `33.89` | **`101.92`** (**`3.008×`**, `64/64`) | `0.7512` | **`1106.8 vs 2250.1 MB`** (`-1143.3 MB`) |
+| `B=8, P=512, +47` | `286.00` | **`785.07`** (**`2.745×`**, `384/384`) | `0.7512` | **`1115.8 vs 2294.8 MB`** (`-1179.0 MB`) |
+
+*(Réplication Receipt `(5)` sur `66fa360`, `sha256: 54bb7dafd67de7e8f19f9380d49fc0558a904aa94a673193ff888127a22af56d` : **`123.26 / 112.25 / 101.08 / 772.31 tok/s`** (`3.988× / 3.070× / 2.733× / 2.559×`). Micro `per_hq_vec` bat `shared` sur les 7 géométries, jusqu'à **`3.460×`** sur `Qwen2.5-0.5B 4K` et **`1.096×`** sur `Llama-8B-GQA 4K`.)*
+
+### D. Statut global
+| Composant | T4 (`sm_75`) | DGX Spark GB10 (`sm_121`) |
 | :--- | :--- | :--- |
-| `bahira/TensorFold` | Synchronisé sans force-push sur `ashhart/TensorFold v1.4.10` (`32e087d24c`, merge `f9c6254e`, diff arbre = `0 B`, ancien HEAD archivé `archive/superspear-pre-v1.4.10`) | **Synchronisé (`v1.4.10`)** |
-| `xeno_zipkv_cuda.cu` v1/v2 + bridge v3 | [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json) (`BF16 vec8` **`115.688 GB/s`**, `Nibble-12b 4K×128 Split-K` **`45.36 us`**, `Qwen2.5-0.5B` E2E Graph **`2.28×–2.90×` `B=1`**) | **`verified_t4_sm75`** |
-| `tests/test_mla_zipkv_ref.py` (CPU) | Parité `SplitZip-12b` `c_KV` `memcmp == 0`, ratios `< 0.77` / `< 0.80`, `G_TILE=8` `<= 1e-6`, `0` violations boxes `576-d`, invariants statiques CUDA | **CPU vérifié (`pytest`)** |
-| `core/cuda/xeno_deltanet_cuda.cu` | À exécuter via [`notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb`](../notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb) Cell 4c ou `bench_deltanet_cuda` | **`unverified_no_gpu`** |
-| `core/cuda/xeno_mla_zipkv_cuda.cu` | À exécuter via [`notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb`](../notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb) Cell 4c ou `bench_mla_zipkv_cuda` | **`unverified_no_gpu`** |
-| `xeno_zipkv_cuda_bridge.cu` v4 (`per_hq_vec`) | À exécuter via Cell 4b du Colab T4 (receipt `(5)`) | **`unverified_no_gpu`** |
+| `bahira/TensorFold` | Sync `v1.4.10` (`f9c6254e`) | Prêt à compiler (`Zig 0.17.0`) |
+| `xeno_zipkv_cuda.cu` + bridge v4 | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
+| `xeno_deltanet_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
+| `xeno_mla_zipkv_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
+| `tests/test_mla_zipkv_ref.py` | **CPU vérifié (`pytest`)** | N/A |

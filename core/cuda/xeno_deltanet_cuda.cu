@@ -4,10 +4,18 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * STATUS: unverified_no_gpu
- *   - Target architectures: sm_75 (Tesla T4) and sm_121 (DGX Spark GB10).
- *   - Authored on a CPU-only environment; compile and verify on real GPU via
- *     notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
+ * STATUS:
+ *   - t4_sm75: verified_t4_sm75 (Tesla T4, driver 580.82.07, 15360 MiB, cc=7.5,
+ *     git_sha 88ae98c3cee85daea1146288aab727c4ac2772e7,
+ *     receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
+ *     sha256 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432):
+ *     Qwen4-35B-A3B shape (B=1, Hk=16, Hv=32, Dk=128, Dv=128, L_conv=4, D_conv=8192):
+ *     K=1 30.597 us (1.000x, 137.1 GB/s), K=4 52.359 us (2.337x, 320.4 GB/s),
+ *     K=8 81.985 us (2.992x, 409.3 GB/s), K=16 119.719 us (3.667x, 560.6 GB/s);
+ *     max_abs_err_out <= 3.129e-07, max_abs_err_state <= 1.211e-08,
+ *     state_xor_rc == 0, state_xor_diffs == 0.
+ *   - gb10_sm121: unverified_no_gpu
+ *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_DN_CUDA_MAIN -Icore \
  *            core/cuda/xeno_deltanet_cuda.cu -o /tmp/bench_deltanet_t4
  *

@@ -21,19 +21,18 @@
  *        benchmarks/xeno_zipkv_cuda_bridge.cu -o /tmp/libxeno_zipkv_cuda.so
  *
  * STATUS:
- *   - Legacy v1/v2 bridge + Full-Stack v3 (append_v2, shared_splitk,
- *     vocab_horizon): verified_t4_sm75 (Tesla T4, PyTorch 2.14.1+cu130,
- *     git_sha 03b1d9d24e89654c701e1e850cd52754e642d13e,
+ *   - Legacy v1/v2 bridge + Full-Stack v3 + v4 (xeno_cuda_attend_gqa_splitk_vec_f16
+ *     + auto-gated Vocab-Horizon): verified_t4_sm75 (Tesla T4, PyTorch 2.14.1+cu130,
+ *     git_sha 88ae98c3cee85daea1146288aab727c4ac2772e7,
  *     docs/data/t4_breakthrough_receipt_2026_12_26.json,
- *     sha256 ef392d1b0ab238a32e2f5dc2e250790cb1ace338d315ef2fb84aa889dd2a5650):
- *     Qwen2.5-0.5B E2E Graph 105.96 / 89.55 / 76.89 / 311.06 tok/s
- *     (2.901x / 2.278x / 2.525x / 1.035x vs FP16 SDPA, 64/64 & 384/384 exact
- *     greedy match, -120.5 to -1171.6 MB peak VRAM, 0 box violations,
- *     0 escape overflows). Honest bottlenecks: 1-stage L2-ball VH prunes
- *     1.6-1.83% (0.725x B=1, 0.096x B=8 vs cuBLAS FP16 lm_head); Holder
- *     cutoff=20 prunes 0.0%.
- *   - v4 addition (xeno_cuda_attend_gqa_splitk_vec_f16): unverified_no_gpu
- *     (vectorized per-Hq Split-K with d_cur_seq + stream_ptr; run on Colab T4).
+ *     sha256 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432):
+ *     Qwen2.5-0.5B E2E Graph 124.17 / 113.67 / 101.92 / 785.07 tok/s
+ *     (3.413x / 3.063x / 3.008x / 2.745x vs FP16 SDPA, 64/64 & 384/384 exact
+ *     greedy match, -121.5 to -1179.0 MB peak VRAM, 0 box violations,
+ *     0 escape overflows); micro per_hq_vec up to 3.460x on Qwen2.5-0.5B 4K
+ *     and 1.096x on Llama-8B-GQA 4K. Honest bottlenecks: 1-stage L2-ball VH
+ *     prunes 1.6-1.63% (auto-gated off -> cuBLAS FP16); Holder cutoff=20 prunes 0.0%.
+ *   - gb10_sm121: unverified_no_gpu
  *
  * SPDX-License-Identifier: MIT
  */

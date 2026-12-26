@@ -5,10 +5,20 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * STATUS: unverified_no_gpu
- *   - Target architectures: sm_75 (Tesla T4) and sm_121 (DGX Spark GB10).
- *   - Authored on a CPU-only environment; compile and verify on real GPU via
- *     notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
+ * STATUS:
+ *   - t4_sm75: verified_t4_sm75 (Tesla T4, driver 580.82.07, 15360 MiB, cc=7.5,
+ *     git_sha 88ae98c3cee85daea1146288aab727c4ac2772e7,
+ *     receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
+ *     sha256 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432):
+ *     d_c=512, d_rope=64, G_TILE=8: memcmp_zero == true, esc_overflow == false,
+ *     box_violations == 0, c_KV ratio 0.75041, combined ratio 0.77814,
+ *     max_abs_err_exact == 0.0, max_abs_err_bnb == 0.0; vs dense BF16 G_TILE=8:
+ *     (Hq=32, T=4K) 1568.834 vs 1568.082 us (0.9995x),
+ *     (Hq=32, T=16K) 12879.462 vs 13016.437 us (1.0106x),
+ *     (Hq=128, T=4K) 12626.968 vs 12820.785 us (1.0153x);
+ *     isotropic holder_cutoff=14.0 prunes 0.0%.
+ *   - gb10_sm121: unverified_no_gpu
+ *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MLA_CUDA_MAIN -Icore/cuda \
  *            core/cuda/xeno_mla_zipkv_cuda.cu -o /tmp/bench_mla_zipkv_t4
  *
