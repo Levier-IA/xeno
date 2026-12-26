@@ -145,3 +145,29 @@ Archive : [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthr
 | `xeno_deltanet_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
 | `xeno_mla_zipkv_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
 | `tests/test_mla_zipkv_ref.py` | **CPU vérifié (`pytest`)** | N/A |
+
+---
+
+## 5. Mode MAX-SPEED (SuperSpear exact + opt-in bounded-lossy)
+
+Séparation stricte : les chemins sans perte (`SplitZip-12b`, `xeno_deltanet_cuda.cu`, `xeno_mla_zipkv_cuda.cu`) restent **100 % inchangés par défaut**. [`core/xeno_spear_policy.h`](../core/xeno_spear_policy.h) + [`core/cuda/xeno_maxspeed_cuda.cu`](../core/cuda/xeno_maxspeed_cuda.cu) ajoutent un mode **opt-in MAX-SPEED** :
+
+### A. Gains SuperSpear **100 % sans perte**
+- **`xeno_spear_draft_next_k(accept_ema, entropy, k_min, k_max)`** : ajuste `K ∈ [1..16]` devant `verify_chunk` / `MTP+DFlash2` (`+9.14%` vs `K` fixe mesuré dans `bahira/superspear`).
+- **`xeno_spear_kv_tier_score(attn, recency)`** : `attn * exp(sqrt(|recency|))` pour placement **HBM ↔ RAM ↔ SSD** sans perte (lossy uniquement si éviction top-M opt-in).
+- **`xeno_cuda_learned_cdf_lookup_u32`** : lookup CDF exact borné (`0` mismatch garanti vs binary search) pour tables triées DRAM/GPU (`d_esc_pos`, `.xnt`).
+
+### B. Noyaux GPU **opt-in bounded-lossy** (`unverified_no_gpu`)
+- **`xeno_cuda_q4_spear_gemv_f16`** & **`xeno_cuda_q4_spear_swiglu_gemv_f16`** : poids cubiques non linéaires SuperSpear **sans LUT** (`4.25 bits/w`, `G=64`, `3.76×` moins de bande passante vs FP16), `SwiGLU` fusionné en 1 seul kernel (`silu_alg` optionnel).
+- **`xeno_cuda_mla_q4_spear_append` / `attend_splitk_f32`** : `c_KV` DeepSeek-V4.1 compressé à **`272 B/tok`** (`0.266×` vs `1,024 B` BF16 ; combiné `c_KV+k_pe` **`400 B/tok` = `0.347×`**) avec `G_TILE=8` partagé + support `d_active_tokens` pour éviction opt-in SPEAR.
+- **`xeno_cuda_deltanet_verify_chunk_bf16state`** : état récurrent `S_h` stocké en `BF16` (`2.0 → 1.0 MiB/couche`, `2×` moins de trafic HBM), calcul interne en registres `FP32`.
+- **Benchmark E2E opt-in** : [`benchmarks/bench_t4_maxspeed_e2e.py`](../benchmarks/bench_t4_maxspeed_e2e.py) (W4A16 + fused SwiGLU + ZipKV lossless + `CUDAGraph` vs FP16 SDPA, rapporte `tok/s`, `VRAM`, `first_step_logit_cosine`, `greedy_token_agreement_pct`).
+
+```bash
+# Build & bench standalone (ARCH=sm_75 sur T4 ou ARCH=sm_121 sur DGX Spark GB10)
+make -C core/cuda ARCH=sm_75 libxeno_maxspeed_cuda.so bench_maxspeed_cuda
+./core/cuda/bench_maxspeed_cuda | tee /tmp/t4_maxspeed_cuda.json
+python3 benchmarks/bench_t4_maxspeed_e2e.py
+```
+
+*Statut : parité CPU C99/NumPy vérifiée ([`tests/test_maxspeed_ref.py`](../tests/test_maxspeed_ref.py)) ; exécution GPU **`unverified_no_gpu`** en attente de `Cell 4d` Colab T4 ou GB10.*
