@@ -98,6 +98,18 @@ def build_and_load_ultraspeed() -> ctypes.CDLL:
         u32, u32, u32, u32, u32, f32, vp, vp, vp, vp, vp,
     ]
     lib.xeno_cuda_gqa_q4_spear_attend_splitk_f16.restype = i32
+
+    lib.xeno_cuda_rmsnorm_f16.argtypes = [vp, vp, f32, vp, u32, u32, vp]
+    lib.xeno_cuda_rmsnorm_f16.restype = i32
+
+    lib.xeno_cuda_rope_qk_f16.argtypes = [vp, vp, vp, vp, u32, u32, u32, u32, vp]
+    lib.xeno_cuda_rope_qk_f16.restype = i32
+
+    lib.xeno_cuda_q4_spear_gemv_res_f16.argtypes = [vp, vp, vp, vp, vp, u32, u32, u32, vp]
+    lib.xeno_cuda_q4_spear_gemv_res_f16.restype = i32
+
+    lib.xeno_cuda_q2_spear_gemv_res_f16.argtypes = [vp, vp, vp, vp, vp, u32, u32, u32, vp]
+    lib.xeno_cuda_q2_spear_gemv_res_f16.restype = i32
     return lib
 
 
@@ -240,9 +252,19 @@ class GqaQ4KvSlab:
         return self.out_buf
 
 
-def _pack_model_weights(model: torch.nn.Module, bits: int, device: torch.device) -> Tuple[List[Dict], Dict, float]:
-    quant_fn = quantize_linear_spear_q4 if bits == 4 else quantize_linear_spear_q2
-    elem_bytes = 4 if bits == 4 else 2
+def _pack_model_weights(
+    model: torch.nn.Module,
+    attn_bits: int,
+    mlp_bits: int,
+    lm_bits: int,
+    device: torch.device,
+) -> Tuple[List[Dict], Dict, float]:
+    attn_q = quantize_linear_spear_q4 if attn_bits == 4 else quantize_linear_spear_q2
+    mlp_q = quantize_linear_spear_q4 if mlp_bits == 4 else quantize_linear_spear_q2
+    lm_q_fn = quantize_linear_spear_q4 if lm_bits == 4 else quantize_linear_spear_q2
+    attn_eb = 4 if attn_bits == 4 else 2
+    mlp_eb = 4 if mlp_bits == 4 else 2
+    lm_eb = 4 if lm_bits == 4 else 2
 
     q_layers: List[Dict] = []
     raw_w_bytes = 0
@@ -252,13 +274,13 @@ def _pack_model_weights(model: torch.nn.Module, bits: int, device: torch.device)
         attn = layer.self_attn
         mlp = layer.mlp
         qkv_w = torch.cat([attn.q_proj.weight.data, attn.k_proj.weight.data, attn.v_proj.weight.data], dim=0)
-        qkv_q, qkv_sc = quant_fn(qkv_w)
+        qkv_q, qkv_sc = attn_q(qkv_w)
         qkv_b = _cat_optional_biases((attn.q_proj, attn.k_proj, attn.v_proj), device)
-        o_q, o_sc = quant_fn(attn.o_proj.weight.data)
+        o_q, o_sc = attn_q(attn.o_proj.weight.data)
         o_b = attn.o_proj.bias.data.to(device=device, dtype=torch.float16).contiguous() if attn.o_proj.bias is not None else None
-        g_q, g_sc = quant_fn(mlp.gate_proj.weight.data)
-        u_q, u_sc = quant_fn(mlp.up_proj.weight.data)
-        d_q, d_sc = quant_fn(mlp.down_proj.weight.data)
+        g_q, g_sc = mlp_q(mlp.gate_proj.weight.data)
+        u_q, u_sc = mlp_q(mlp.up_proj.weight.data)
+        d_q, d_sc = mlp_q(mlp.down_proj.weight.data)
         d_b = mlp.down_proj.bias.data.to(device=device, dtype=torch.float16).contiguous() if mlp.down_proj.bias is not None else None
 
         in_nw = layer.input_layernorm.weight.data.to(device=device, dtype=torch.float16).contiguous()
@@ -278,15 +300,16 @@ def _pack_model_weights(model: torch.nn.Module, bits: int, device: torch.device)
         })
         raw_w_bytes += (qkv_w.numel() + attn.o_proj.weight.numel() + mlp.gate_proj.weight.numel() + mlp.up_proj.weight.numel() + mlp.down_proj.weight.numel()) * 2
         q_w_bytes += (
-            (qkv_q.numel() + o_q.numel() + g_q.numel() + u_q.numel() + d_q.numel()) * elem_bytes
+            (qkv_q.numel() + o_q.numel()) * attn_eb
+            + (g_q.numel() + u_q.numel() + d_q.numel()) * mlp_eb
             + (qkv_sc.numel() + o_sc.numel() + g_sc.numel() + u_sc.numel() + d_sc.numel()) * 2
         )
 
-    lm_q, lm_sc = quant_fn(model.lm_head.weight.data)
+    lm_q, lm_sc = lm_q_fn(model.lm_head.weight.data)
     lm_b = model.lm_head.bias.data.to(device=device, dtype=torch.float16).contiguous() if model.lm_head.bias is not None else None
     norm_w = model.model.norm.weight.data.to(device=device, dtype=torch.float16).contiguous()
     raw_w_bytes += model.lm_head.weight.numel() * 2
-    q_w_bytes += lm_q.numel() * elem_bytes + lm_sc.numel() * 2
+    q_w_bytes += lm_q.numel() * lm_eb + lm_sc.numel() * 2
 
     lm_pack = {
         "norm_w": norm_w,
@@ -304,7 +327,9 @@ def _run_profile_config(
     model: torch.nn.Module,
     model_id: str,
     profile: str,
-    bits: int,
+    attn_bits: int,
+    mlp_bits: int,
+    lm_bits: int,
     window_sink: int,
     window_recent: int,
     q_layers: List[Dict],
@@ -320,6 +345,7 @@ def _run_profile_config(
     base_seq: torch.Tensor,
     device: torch.device,
 ) -> Dict:
+    assert B == 1, "ULTRA-SPEED v2 Turbo direct decode path requires B==1 contiguous [1, 1, H*D] == [1, H, 1, D]"
     eps = float(getattr(model.config, "rms_norm_eps", 1e-6))
     max_seq = actual_p + n_gen + 16
     num_splits = 32
@@ -327,9 +353,13 @@ def _run_profile_config(
     slabs: Dict[int, GqaQ4KvSlab] = {}
     orig_attn = {li: layers[li].self_attn.forward for li in range(len(layers))}
 
-    gemv_fn = lib.xeno_cuda_rmsnorm_q4_spear_gemv_f16 if bits == 4 else lib.xeno_cuda_q2_spear_gemv_f16
-    qkv_fn = lib.xeno_cuda_rmsnorm_q4_spear_qkv_f16 if bits == 4 else lib.xeno_cuda_rmsnorm_q2_spear_qkv_f16
-    swiglu_fn = lib.xeno_cuda_rmsnorm_q4_spear_swiglu_gemv_f16 if bits == 4 else lib.xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16
+    qkv_fn = lib.xeno_cuda_rmsnorm_q4_spear_qkv_f16 if attn_bits == 4 else lib.xeno_cuda_rmsnorm_q2_spear_qkv_f16
+    o_res_fn = lib.xeno_cuda_q4_spear_gemv_res_f16 if attn_bits == 4 else lib.xeno_cuda_q2_spear_gemv_res_f16
+    swiglu_fn = lib.xeno_cuda_rmsnorm_q4_spear_swiglu_gemv_f16 if mlp_bits == 4 else lib.xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16
+    down_res_fn = lib.xeno_cuda_q4_spear_gemv_res_f16 if mlp_bits == 4 else lib.xeno_cuda_q2_spear_gemv_res_f16
+    lm_gemv_fn = lib.xeno_cuda_rmsnorm_q4_spear_gemv_f16 if lm_bits == 4 else lib.xeno_cuda_q2_spear_gemv_f16
+    rmsnorm_fn = lib.xeno_cuda_rmsnorm_f16
+    rope_fn = lib.xeno_cuda_rope_qk_f16
 
     ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     graph_tok_s = None
@@ -384,12 +414,12 @@ def _run_profile_config(
         hidden_k = q_layers[0]["qkv"][6]
 
         # Pre-allocate static decode buffers (zero allocator work inside CUDA Graph).
+        buf_h = torch.empty((B, 1, hidden_k), dtype=torch.float16, device=device)
+        buf_norm = torch.empty((B, 1, hidden_k), dtype=torch.float16, device=device)
         buf_q = torch.empty((B, 1, hq0 * hd0), dtype=torch.float16, device=device)
         buf_k = torch.empty((B, 1, hkv0 * hd0), dtype=torch.float16, device=device)
         buf_v = torch.empty((B, 1, hkv0 * hd0), dtype=torch.float16, device=device)
-        buf_ao = torch.empty((B, 1, hq0 * hd0), dtype=torch.float16, device=device)
         buf_inter = torch.empty((B, 1, inter_m), dtype=torch.float16, device=device)
-        buf_proj = torch.empty((B, 1, hidden_k), dtype=torch.float16, device=device)
 
         static_tok = first_tok.clone()
         static_pos = torch.full((B, 1), actual_p, dtype=torch.long, device=device)
@@ -411,58 +441,65 @@ def _run_profile_config(
 
         def _decode_direct_ultra(tok_ids: torch.Tensor, pos_ids: torch.Tensor) -> None:
             sp = _cur_stream_ptr()
-            h = model.model.embed_tokens(tok_ids)
-            cos, sin = model.model.rotary_emb(h, pos_ids)
+            buf_h.copy_(model.model.embed_tokens(tok_ids))
+            cos, sin = model.model.rotary_emb(buf_h, pos_ids)
+            cos_h = cos.to(torch.float16).contiguous()
+            sin_h = sin.to(torch.float16).contiguous()
             for li, ql in enumerate(q_layers):
                 qkv_q, qkv_sc, qkv_b, mq, mk, mv, k_dim = ql["qkv"]
+                hd = ql["head_dim"]
+                rc = rmsnorm_fn(buf_h.data_ptr(), ql["in_nw"].data_ptr(), eps, buf_norm.data_ptr(), B, hidden_k, sp)
+                if rc != 0:
+                    raise RuntimeError(f"{profile} in_norm rc={rc}")
                 rc = qkv_fn(
-                    h.data_ptr(), ql["in_nw"].data_ptr(), eps,
+                    buf_norm.data_ptr(), None, eps,
                     qkv_q.data_ptr(), qkv_sc.data_ptr(), qkv_b.data_ptr() if qkv_b is not None else None,
                     buf_q.data_ptr(), buf_k.data_ptr(), buf_v.data_ptr(),
                     B, mq, mk, mv, k_dim, sp,
                 )
                 if rc != 0:
                     raise RuntimeError(f"{profile} qkv rc={rc}")
-                hd = ql["head_dim"]
-                q_t = buf_q.view(B, 1, ql["hq"], hd).transpose(1, 2)
-                k_t = buf_k.view(B, 1, ql["hkv"], hd).transpose(1, 2)
-                v_t = buf_v.view(B, 1, ql["hkv"], hd).transpose(1, 2)
-                q_t, k_t = apply_rotary_pos_emb(q_t, k_t, cos, sin)
-                q_c = q_t.contiguous()
-                k_c = k_t.contiguous()
-                v_c = v_t.contiguous()
-                slab = slabs[li]
-                slab.append_one(k_c, v_c, static_cur_seq, sp)
-                ao = slab.attend(q_c, ql["scale"], static_seq_len, window_sink, window_recent, sp)
-                buf_ao.copy_(ao.view(B, 1, mq))
-                oq, osc, ob, om, ok = ql["o_proj"]
-                rc = gemv_fn(
-                    buf_ao.data_ptr(), None, eps, oq.data_ptr(), osc.data_ptr(),
-                    ob.data_ptr() if ob is not None else None, buf_proj.data_ptr(), B, om, ok, sp,
+                rc = rope_fn(
+                    buf_q.data_ptr(), buf_k.data_ptr(), cos_h.data_ptr(), sin_h.data_ptr(),
+                    B, ql["hq"], ql["hkv"], hd, sp,
                 )
                 if rc != 0:
-                    raise RuntimeError(f"{profile} o_proj rc={rc}")
-                h = h + buf_proj
+                    raise RuntimeError(f"{profile} rope rc={rc}")
+                slab = slabs[li]
+                slab.append_one(buf_k, buf_v, static_cur_seq, sp)
+                ao = slab.attend(buf_q, ql["scale"], static_seq_len, window_sink, window_recent, sp)
+                oq, osc, ob, om, ok = ql["o_proj"]
+                rc = o_res_fn(
+                    ao.data_ptr(), oq.data_ptr(), osc.data_ptr(),
+                    ob.data_ptr() if ob is not None else None, buf_h.data_ptr(), B, om, ok, sp,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"{profile} o_proj_res rc={rc}")
 
+                rc = rmsnorm_fn(buf_h.data_ptr(), ql["post_nw"].data_ptr(), eps, buf_norm.data_ptr(), B, hidden_k, sp)
+                if rc != 0:
+                    raise RuntimeError(f"{profile} post_norm rc={rc}")
                 gq, gsc, uq, usc, im, ik = ql["swiglu"]
                 rc = swiglu_fn(
-                    h.data_ptr(), ql["post_nw"].data_ptr(), eps,
+                    buf_norm.data_ptr(), None, eps,
                     gq.data_ptr(), gsc.data_ptr(), uq.data_ptr(), usc.data_ptr(),
                     buf_inter.data_ptr(), B, im, ik, 1, sp,
                 )
                 if rc != 0:
                     raise RuntimeError(f"{profile} swiglu rc={rc}")
                 dq, dsc, db, dm, dk = ql["down_proj"]
-                rc = gemv_fn(
-                    buf_inter.data_ptr(), None, eps, dq.data_ptr(), dsc.data_ptr(),
-                    db.data_ptr() if db is not None else None, buf_proj.data_ptr(), B, dm, dk, sp,
+                rc = down_res_fn(
+                    buf_inter.data_ptr(), dq.data_ptr(), dsc.data_ptr(),
+                    db.data_ptr() if db is not None else None, buf_h.data_ptr(), B, dm, dk, sp,
                 )
                 if rc != 0:
-                    raise RuntimeError(f"{profile} down_proj rc={rc}")
-                h = h + buf_proj
+                    raise RuntimeError(f"{profile} down_proj_res rc={rc}")
 
-            rc = gemv_fn(
-                h.data_ptr(), lm_pack["norm_w"].data_ptr(), eps,
+            rc = rmsnorm_fn(buf_h.data_ptr(), lm_pack["norm_w"].data_ptr(), eps, buf_norm.data_ptr(), B, lm_pack["k"], sp)
+            if rc != 0:
+                raise RuntimeError(f"{profile} final_norm rc={rc}")
+            rc = lm_gemv_fn(
+                buf_norm.data_ptr(), None, eps,
                 lm_pack["q"].data_ptr(), lm_pack["sc"].data_ptr(),
                 lm_pack["bias"].data_ptr() if lm_pack["bias"] is not None else None,
                 static_logits.data_ptr(), B, lm_pack["m"], lm_pack["k"], sp,
@@ -597,32 +634,49 @@ def main() -> None:
     results: List[Dict] = []
 
     # Profiles 1 & 2: Q4-SPEAR (full KV, then O(1) sink=64/recent=512 window)
-    q4_layers, q4_lm, q4_ratio = _pack_model_weights(model, 4, device)
+    q4_layers, q4_lm, q4_ratio = _pack_model_weights(model, 4, 4, 4, device)
     print(f"[q4] packed all layers + lm_head: weight_ratio={q4_ratio}")
     for profile, sink, recent in (("ultra_q4_full", 0, 0), ("ultra_q4_win576", 64, 512)):
         for cfg in configs:
             B, _, n_gen = cfg
             actual_p, input_ids, base_tok_s, base_vram_mb, base_logits0, base_seq = baselines[cfg]
             row = _run_profile_config(
-                lib, model, model_id, profile, 4, sink, recent, q4_layers, q4_lm, q4_ratio,
+                lib, model, model_id, profile, 4, 4, 4, sink, recent, q4_layers, q4_lm, q4_ratio,
                 B, actual_p, n_gen, input_ids, base_tok_s, base_vram_mb, base_logits0, base_seq, device,
             )
             print(json.dumps(row))
             results.append(row)
 
-    # Free Q4 weights cleanly before packing Q2 weights.
+    # Free Q4 weights cleanly before packing mixed/Q2 weights.
     del q4_layers, q4_lm
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Profile 3: Q2-SPEAR speed ceiling (all weights Q2 + GQA Q4 KV win576)
-    q2_layers, q2_lm, q2_ratio = _pack_model_weights(model, 2, device)
+    # Profile 3: Mixed-precision sweet spot (Q4 attn + Q4 lm_head + Q2 MLP, full KV)
+    mix_layers, mix_lm, mix_ratio = _pack_model_weights(model, 4, 2, 4, device)
+    print(f"[mix] packed Q4 attn/lm_head + Q2 MLP: weight_ratio={mix_ratio}")
+    for cfg in configs:
+        B, _, n_gen = cfg
+        actual_p, input_ids, base_tok_s, base_vram_mb, base_logits0, base_seq = baselines[cfg]
+        row = _run_profile_config(
+            lib, model, model_id, "ultra_mix_q4attn_q2mlp", 4, 2, 4, 0, 0, mix_layers, mix_lm, mix_ratio,
+            B, actual_p, n_gen, input_ids, base_tok_s, base_vram_mb, base_logits0, base_seq, device,
+        )
+        print(json.dumps(row))
+        results.append(row)
+
+    del mix_layers, mix_lm
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Profile 4: Q2-SPEAR speed ceiling (all weights Q2 + GQA Q4 KV win576)
+    q2_layers, q2_lm, q2_ratio = _pack_model_weights(model, 2, 2, 2, device)
     print(f"[q2] packed all layers + lm_head: weight_ratio={q2_ratio}")
     for cfg in configs:
         B, _, n_gen = cfg
         actual_p, input_ids, base_tok_s, base_vram_mb, base_logits0, base_seq = baselines[cfg]
         row = _run_profile_config(
-            lib, model, model_id, "ultra_q2_ceiling", 2, 64, 512, q2_layers, q2_lm, q2_ratio,
+            lib, model, model_id, "ultra_q2_ceiling", 2, 2, 2, 64, 512, q2_layers, q2_lm, q2_ratio,
             B, actual_p, n_gen, input_ids, base_tok_s, base_vram_mb, base_logits0, base_seq, device,
         )
         print(json.dumps(row))
@@ -632,8 +686,10 @@ def main() -> None:
         "gpu": props.name,
         "compute_cap": f"{props.major}.{props.minor}",
         "torch": torch.__version__,
-        "mode": "opt_in_ultraspeed_fused_rmsnorm_qkv_swiglu_lmhead_gqa_q4_kv_q2_ceiling",
+        "mode": "opt_in_ultraspeed_v2_turbo_0smem_shfl_lut_rope_resadd_single_norm_lmhead",
+        "model_fp16_resident": True,
         "weight_ratio_q4": q4_ratio,
+        "weight_ratio_mix_q4attn_q2mlp": mix_ratio,
         "weight_ratio_q2": q2_ratio,
         "e2e_results": results,
     }

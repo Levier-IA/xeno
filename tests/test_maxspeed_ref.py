@@ -296,11 +296,38 @@ def test_spear_q2_rms_and_gqa_q4_kv_window() -> None:
     assert _select_window(512, 64, 512) == list(range(512))
     assert _select_window(576, 64, 512) == list(range(576))
 
+    # 5. Half-split RoPE exact equivalence (x0*c0 - x1*s0, x1*c1 + x0*s1) vs HF rotate_half
+    for d_head in (64, 128):
+        half = d_head // 2
+        q_r = rng.normal(0.0, 1.0, size=(8, d_head)).astype(np.float32)
+        ang = rng.uniform(-3.14, 3.14, size=(d_head,)).astype(np.float32)
+        cos_v = np.cos(ang).astype(np.float32)
+        sin_v = np.sin(ang).astype(np.float32)
+        rot_half = np.concatenate([-q_r[:, half:], q_r[:, :half]], axis=-1)
+        hf_ref = q_r * cos_v[None, :] + rot_half * sin_v[None, :]
+        ours = np.empty_like(q_r)
+        ours[:, :half] = q_r[:, :half] * cos_v[None, :half] - q_r[:, half:] * sin_v[None, :half]
+        ours[:, half:] = q_r[:, half:] * cos_v[None, half:] + q_r[:, :half] * sin_v[None, half:]
+        assert float(np.max(np.abs(hf_ref - ours))) < 1e-6
+
+    # 6. Factored-scale LUT dot-product parity (Q4 & Q2)
+    u4 = np.arange(16, dtype=np.float32) * (2.0 / 15.0) - 1.0
+    lut4 = u4 * (np.float32(C1) + np.float32(C3) * (u4 * u4))
+    u2 = np.array([-3.0, -1.0, 1.0, 3.0], dtype=np.float32)
+    lut2 = u2 * (np.float32(0.44643) + np.float32(0.00635) * (u2 * u2))
+    x64 = rng.normal(0.0, 0.5, size=(64,)).astype(np.float32)
+    sc_g = np.float32(0.37)
+    idx4 = rng.integers(0, 16, size=(64,))
+    idx2 = rng.integers(0, 4, size=(64,))
+    assert abs(float(np.dot(x64, lut4[idx4] * sc_g) - sc_g * np.dot(x64, lut4[idx4]))) < 1e-5
+    assert abs(float(np.dot(x64, lut2[idx2] * sc_g) - sc_g * np.dot(x64, lut2[idx2]))) < 1e-5
+
 
 def test_maxspeed_cuda_invariants_and_e2e_ast() -> None:
     text = MAXSPEED_CU.read_text(encoding="utf-8")
     assert "SPDX-License-Identifier: MIT" in text
-    assert "ultra_speed_t4_sm75: unverified_no_gpu" in text
+    assert "ultra_speed_t4_sm75: verified_t4_sm75" in text
+    assert "ultra_v2_t4_sm75: unverified_no_gpu" in text
     assert "gb10_sm121: unverified_no_gpu" in text
     code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(("*", "/*", "//"))]
     assert not any("cudaHostRegisterMapped" in ln for ln in code_lines)
@@ -322,6 +349,10 @@ def test_maxspeed_cuda_invariants_and_e2e_ast() -> None:
         "xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16",
         "xeno_cuda_gqa_q4_spear_append",
         "xeno_cuda_gqa_q4_spear_attend_splitk_f16",
+        "xeno_cuda_rmsnorm_f16",
+        "xeno_cuda_rope_qk_f16",
+        "xeno_cuda_q4_spear_gemv_res_f16",
+        "xeno_cuda_q2_spear_gemv_res_f16",
     ):
         assert f'extern "C" int {sym}(' in text, f"Missing {sym}"
 

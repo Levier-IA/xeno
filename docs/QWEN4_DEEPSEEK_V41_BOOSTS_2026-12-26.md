@@ -181,12 +181,19 @@ Séparation stricte : les chemins sans perte (`SplitZip-12b`, `xeno_deltanet_cud
 | `B=1, P=4096, +63` | `29.31` | **`120.36`** (**`4.107×`**) | `0.976275` | **`100.0%`** | `-1,153.1 MB` |
 | `B=8, P=512, +47` | `285.80` | `495.29` (`1.733×` vs `785.07` v4) | `0.968684` | **`100.0%`** | `-1,157.4 MB` |
 
-### C. Profil **ULTRA-SPEED** opt-in lossy (full focus `B=1` speed — `implemented_cpu_verified`, GPU **`unverified_no_gpu`**)
-Séparé des chemins sans perte et de `bench_t4_maxspeed_e2e.py`, [`core/xeno_spear_policy.h`](../core/xeno_spear_policy.h) + [`core/cuda/xeno_maxspeed_cuda.cu`](../core/cuda/xeno_maxspeed_cuda.cu) + [`benchmarks/bench_t4_ultraspeed_e2e.py`](../benchmarks/bench_t4_ultraspeed_e2e.py) ajoutent 8 noyaux CUDA opt-in :
-- **Fused `RMSNorm + Q4-SPEAR`**: `xeno_cuda_rmsnorm_q4_spear_gemv_f16` (`final_norm + lm_head`), `xeno_cuda_rmsnorm_q4_spear_qkv_f16` (`1` launch au lieu de `3`), `xeno_cuda_rmsnorm_q4_spear_swiglu_gemv_f16`.
-- **`Q2-SPEAR` (`2.25 bits/w`, `G=64`, ratio `0.140625×`, RMS-Lloyd-Max sans LUT)** : `xeno_cuda_q2_spear_gemv_f16`, `xeno_cuda_rmsnorm_q2_spear_qkv_f16`, `xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16`.
-- **`GQA Q4-SPEAR KV` (`D ∈ {64, 128}`, `0.265625×`) + fenêtre O(1) Sink+Recent** : `xeno_cuda_gqa_q4_spear_append` + `xeno_cuda_gqa_q4_spear_attend_splitk_f16` (Mode A `d_active_tokens`, Mode B `window_sink=64, window_recent=512`, Mode C full).
-- **3 profils E2E `Qwen2.5-0.5B-Instruct` (`CUDAGraph`, `B=1`)** : `ultra_q4_full`, `ultra_q4_win576`, `ultra_q2_ceiling`.
+### C. Profil **ULTRA-SPEED v1 (`verified_t4_sm75`) & v2 Turbo (`unverified_no_gpu`)**
+Séparé des chemins sans perte et de `bench_t4_maxspeed_e2e.py` :
+- **Receipt `(8)` (`f7487a6`, `26/26` PASS, `sha256: 14c8407175b4a125b139fcfef64942591bfcfb85dac078903cf1016e8d386515`) — ULTRA-SPEED v1 `verified_t4_sm75`** :
+  - `ultra_q4_full` E2E `Qwen2.5-0.5B` (`B=1`, `CUDAGraph`) : **`188.29 / 165.73 / 145.22 tok/s`** (**`5.226× / 4.487× / 3.779×`** vs FP16 SDPA, **`100.0%` greedy agree**, `-923.2 MB` à `4K`).
+  - `ultra_q4_win576` (`sink=64, recent=512`) : **`187.31 / 184.44 / 186.66 tok/s`** (`5.199× / 4.994× / 4.857×`).
+  - `Q2-SPEAR 4K×4K B=1` : `368.736 -> 86.933 us` (**`4.242×`**, **`385.98 GB/s`** eff. FP16, `cos=0.942438`).
+  - `RMSNorm+Q4 QKV` : **`2.652×`** (`Qwen2.5`, `cos=0.995947`) / **`2.465×`** (`Llama-8B`, `cos=0.995609`).
+  - `GQA Q4 KV` (`0.265625×`) `win576` : `D=64` **`3.415×`** (`cos=0.993599`) / `D=128` **`4.484×`** (`cos=0.996429`).
+  - Limite honnête v1 : `lm_head` recalculait `RMSNorm(x)` dans `37,984` blocs (`2.066 ms` Q4 / `1.778 ms` Q2 = `~39%` du token) ; `ultra_q2_ceiling` (`195.47 tok/s`) dégrade la qualité sans calibration (`logit_cos = -0.075..+0.149`, `greedy_agree = 1.56%`).
+- **ULTRA-SPEED v2 Turbo (`ultra_v2_t4_sm75: unverified_no_gpu`, `gb10_sm121: unverified_no_gpu`)** :
+  - **LUT `__shfl_sync` 1 cycle** en registres de warp + échelles factorisées + `uint4` (`8` FP16/load) + **0 SMEM / 0 `__syncthreads()`** sur les 6 fast paths `B=1` (`xeno_{q4,q2}_spear_{gemv,qkv,swiglu}_b1_kernel`).
+  - **`xeno_cuda_rmsnorm_f16`** (1 seul `RMSNorm` avant `lm_head`, mesure `b1_q4_us` ajoutée en section `5b`), **`xeno_cuda_rope_qk_f16`** (RoPE in-place sans PyTorch), **`xeno_cuda_{q4,q2}_spear_gemv_res_f16`** (residual-add fusionné).
+  - **4 profils E2E** dans [`benchmarks/bench_t4_ultraspeed_e2e.py`](../benchmarks/bench_t4_ultraspeed_e2e.py) : `ultra_q4_full`, `ultra_q4_win576`, **`ultra_mix_q4attn_q2mlp`** (`4/2/4`), `ultra_q2_ceiling` (`model_fp16_resident: true` documenté).
 
 ```bash
 # Build & bench standalone (ARCH=sm_75 sur T4 ou ARCH=sm_121 sur DGX Spark GB10)
@@ -196,4 +203,4 @@ python3 benchmarks/bench_t4_maxspeed_e2e.py
 python3 benchmarks/bench_t4_ultraspeed_e2e.py
 ```
 
-*Statut : MAX-SPEED **`verified_t4_sm75`** (`367c188`, `22/22` PASS, `sha256: 19c606932aa69309d794ca6984fc779403cc61e70a82f36fbd84ae5033418862`) ; ULTRA-SPEED **`ultra_speed_t4_sm75: unverified_no_gpu`** ; **`gb10_sm121: unverified_no_gpu`**.*
+*Statut : MAX-SPEED + ULTRA-SPEED v1 **`verified_t4_sm75`** (`f7487a6`, `26/26` PASS, `sha256: 14c8407175b4a125b139fcfef64942591bfcfb85dac078903cf1016e8d386515`) ; ULTRA-SPEED v2 Turbo **`ultra_v2_t4_sm75: unverified_no_gpu`** ; **`gb10_sm121: unverified_no_gpu`**.*
