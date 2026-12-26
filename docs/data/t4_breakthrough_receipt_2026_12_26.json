@@ -1,40 +1,46 @@
 {
   "date": "2026-12-26",
-  "git_sha": "9c93f14eec4225fc8747279828ac7648a9518897",
+  "git_sha": "fc8c81c81dc397663b5ea04bcab656befad58705",
   "gpu": "Tesla T4, 580.82.07, 15360 MiB, 7.5",
   "cuda_zipkv_sm75": {
     "splitzip_bf16_32mib": {
       "ratio": 0.754208,
       "esc": 28237,
       "memcmp_zero": true,
-      "enc_gbps": 89.247,
-      "dec_gbps": 81.852
+      "enc_gbps": 74.398,
+      "dec_gbps": 76.804,
+      "v2_vec8_memcmp_zero": true,
+      "v2_vec8_dec_gbps": 115.674,
+      "v2_vec8_speedup_x": 1.51
     },
     "splitzip_fp8_e5m2_16mib": {
       "esc": 20834,
       "memcmp_zero": true,
-      "dec_gbps": 91.191
+      "dec_gbps": 83.561
     },
     "zipkv_attend_nibble12_4k_d128": {
       "tokens": 4096,
       "head_dim": 128,
-      "latency_us": 4674.83,
-      "max_abs_err": 1.043e-07
+      "v1_1warp_us": 4876.19,
+      "v1_max_abs_err": 1.043e-07,
+      "v2_splitk32_us": 45.45,
+      "v2_splitk_max_abs_err": 5.588e-09,
+      "v2_splitk_speedup_x": 107.28
     }
   },
   "cpu_breakthroughs_colab": {
     "derived_speedups": {
-      "splitzip_bf16_decode_avx2_vs_scalar_x": 6.52,
+      "splitzip_bf16_decode_avx2_vs_scalar_x": 11.59,
       "splitzip_bf16_encode_avx2_vs_scalar_x": 1.01,
-      "zipkv_full_attend_avx2_vs_scalar_16k_d64_x": 4.93,
-      "bnb_1e3_vs_scalar_zipkv_16k_d64_x": 3.81
+      "zipkv_full_attend_avx2_vs_scalar_16k_d64_x": 4.44,
+      "bnb_1e3_vs_scalar_zipkv_16k_d64_x": 3.98
     },
     "splitzip_bf16_16mib_avx2": {
       "ratio": 0.754171,
       "esc": 13994,
       "memcmp_zero": true,
-      "enc_gbps": 0.81,
-      "dec_gbps": 10.157
+      "enc_gbps": 0.429,
+      "dec_gbps": 8.669
     }
   },
   "real_smollm2_kv_t4": {
@@ -53,5 +59,6 @@
     "bnb_1e4_err": 2.0489096641540527e-08,
     "bnb_1e3_pruned": 0,
     "bnb_1e3_err": 2.0489096641540527e-08
-  }
+  },
+  "tok_s_vs_sdpa_t4": {}
 }

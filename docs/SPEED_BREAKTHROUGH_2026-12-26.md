@@ -1,6 +1,6 @@
 # XENO Speed Breakthroughs Report — AVX2 `vpshufb` × Certified B&B ZipKV × DeltaNet Chunk Verify (2026-12-26)
 
-**Status:** `[measured]` on CPU (Linux `x86_64`, 4× vCPU, GCC 13.3, `-ffp-contract=off`, no GPU); CUDA kernels remain `unverified_no_gpu`.
+**Status:** `[measured]` on CPU (Linux `x86_64`, 4× vCPU, GCC 13.3, `-ffp-contract=off`) **and** Tesla T4 (`sm_75`) for CUDA v1+v2 kernels; `tok_s_vs_sdpa_t4` (pending Cell 4b rerun) and `GB10 sm_121` remain `unverified_no_gpu`.
 **Claims Receipt:** [`docs/data/breakthroughs_2026_12_26.json`](data/breakthroughs_2026_12_26.json) (`sha256`: `27592b7798672a6a6cd6c9ef6056bf069537da8efe4de2d16290a7c2fe9946de`).
 
 ## 1. Breakthroughs Shipped
@@ -43,18 +43,18 @@
 | `16` | `265.00 -> 250.77` (`1.057×`) | `196.69 -> 130.68` (`1.505×`) | `0.0` | cumulative `0.8785` |
 
 ### D. Real Tesla T4 (`sm_75`) CUDA Validation (`docs/data/t4_breakthrough_receipt_2026_12_26.json`)
-- **Hardware:** `Tesla T4, driver 580.82.07, 15360 MiB, cc=7.5` · `CUDA 13.0` · `git_sha: 9c93f14eec4225fc8747279828ac7648a9518897` · `sha256: e80301c2d6954af5dd40e1a617362469d90fcd6b64021b2aec8c3103f51eabb9`.
-- **Colab Xeon CPU (`bench_breakthroughs_2026_12_26.py`, Cell 4 PASS):** SplitZip BF16 AVX2 `vpshufb` decode **`10.157 GB/s`** (**`6.52×`** vs scalar), fused attention `16K d=64` **`4.93×`** vs scalar, B&B `1e-3` **`3.81×`** vs scalar (`memcmp == 0`).
+- **Hardware:** `Tesla T4, driver 580.82.07, 15360 MiB, cc=7.5` · `git_sha: fc8c81c81dc397663b5ea04bcab656befad58705` · `sha256: 5b117682985ef8ccd386572e516d0a4fd8c8734b9091e3404fddbaab338de482`.
+- **Colab Xeon CPU (`bench_breakthroughs_2026_12_26.py`, Cell 3 PASS):** SplitZip BF16 AVX2 `vpshufb` decode **`8.669 GB/s`** (**`11.59×`** vs scalar; `0.429 GB/s` enc = `1.01×`), fused attention `16K d=64` **`4.44×`** vs scalar, B&B `1e-3` **`3.98×`** vs scalar (`memcmp == 0`).
 
-| Kernel (`core/cuda/xeno_zipkv_cuda.cu` v1) | Ratio / Size | Throughput / Latency (`9c93f14`) | Prior Run (`ab13c8b`) | Invariant |
+| Kernel (`core/cuda/xeno_zipkv_cuda.cu` v1 & v2) | Ratio / Size | v1 (`fc8c81c`) | **v2 (`fc8c81c`)** | Invariant |
 |---|---:|---:|---:|---|
-| `SplitZip BF16` encode (`32 MiB`, `28,237` esc) | `0.754208` | **`89.247 GB/s`** (`110.2×` vs Colab CPU) | `67.898 GB/s` | `memcmp == 0` |
-| `SplitZip BF16` decode (`32 MiB`, `28,237` esc) | `0.754208` | **`81.852 GB/s`** (`8.06×` vs Colab AVX2) | `71.284 GB/s` | `memcmp == 0` |
-| `SplitZip FP8 E5M2` decode (`16 MiB`, `20,834` esc) | — | **`91.191 GB/s`** | `83.619 GB/s` | `memcmp == 0` |
-| `ZipFusion Nibble-12b` 1-warp (`4096×128`) | — | `4674.83 us` (single-warp baseline) | `4618.30 us` | `max_abs_err = 1.043e-07` |
-| Real `SmolLM2-135M-Instruct` KV on T4 (`512×64`, `32p`, `131,072 B`) | SplitZip `0.751831`, AdaCode `0.751549` | `0/32` pruned | `0/32` pruned | `memcmp == 0`, `0` viol., `err = 2.05e-08` |
+| `SplitZip BF16` encode (`32 MiB`, `28,237` esc) | `0.754208` | `74.398 GB/s` | — | `memcmp == 0` |
+| `SplitZip BF16` decode (`32 MiB`, `28,237` esc) | `0.754208` | `76.804 GB/s` | **`115.674 GB/s`** (`1.51×` vs v1, `13.34×` vs Colab AVX2) | `memcmp == 0` |
+| `SplitZip FP8 E5M2` decode (`16 MiB`, `20,834` esc) | — | `83.561 GB/s` | — | `memcmp == 0` |
+| `ZipFusion Nibble-12b` (`4096×128`) | — | `4876.19 us` (1-warp, `err = 1.043e-07`) | **`45.45 us`** (Split-K 32, **`107.28×`** vs v1, `err = 5.588e-09`) | `max_abs_err = 5.588e-09` |
+| Real `SmolLM2-135M-Instruct` KV on T4 (`512×64`, `32p`, `131,072 B`) | SplitZip `0.751831`, AdaCode `0.751549` | `0/32` pruned | — | `memcmp == 0`, `0` viol., `full_err = 1.49e-08`, `bnb_1e3_err = 2.05e-08` |
 
-- **Status:** v1 CUDA kernels **`verified_t4_sm75`**; v2 kernels (`xeno_splitzip_bf16_decode_vec8_kernel` & FlashDecoding `splitk` multi-CTA attention, now driven from tracked [`benchmarks/bench_zipkv_t4.cu`](../benchmarks/bench_zipkv_t4.cu)) and `GB10 sm_121` remain honestly tagged `unverified_no_gpu`.
+- **Status:** v1 **and** v2 CUDA kernels (`xeno_splitzip_bf16_decode_vec8_kernel` + FlashDecoding `splitk` multi-CTA attention, driven from [`benchmarks/bench_zipkv_t4.cu`](../benchmarks/bench_zipkv_t4.cu)) are **`verified_t4_sm75`**; `tok_s_vs_sdpa_t4` (pending Cell 4b rerun after `bench_t4_tok_s_vs_baseline.py` Py3.13/CUDA fixes) and `GB10 sm_121` remain honestly tagged `unverified_no_gpu`.
 
 ## 3. Verification Matrix
 - **GCC 13.3 `-O3 -mavx2 -mfma -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG`**: `tests/test_zipkv.c` PASS, `tests/test_deltanet.c` PASS.

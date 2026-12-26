@@ -5,13 +5,15 @@
  * SPDX-License-Identifier: MIT
  *
  * STATUS:
- *   - v1 kernels: verified_t4_sm75 (Tesla T4, driver 580.82.07, CUDA 13.0,
+ *   - v1 + v2 kernels: verified_t4_sm75 (Tesla T4, driver 580.82.07,
+ *     15360 MiB, cc=7.5, git_sha fc8c81c81dc397663b5ea04bcab656befad58705,
  *     receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
- *     sha256 bae4e4d084755fd3e3d3f5ce7be378eb8d8891418b36679203fcec81034289f0):
- *     SplitZip BF16 67.898 GB/s enc / 71.284 GB/s dec (memcmp == 0),
- *     SplitZip FP8 E5M2 83.619 GB/s dec (memcmp == 0),
- *     single-warp Nibble-12b 4K d=128 attend 4618.30 us (max_abs_err = 1.043e-07).
- *   - v2 kernels (vec8 decode + FlashDecoding split-K attention): unverified_no_gpu
+ *     sha256 5b117682985ef8ccd386572e516d0a4fd8c8734b9091e3404fddbaab338de482):
+ *     SplitZip BF16 v1 74.398 GB/s enc / 76.804 GB/s dec (memcmp == 0),
+ *     SplitZip BF16 v2 vec8 115.674 GB/s dec (1.51x vs v1, memcmp == 0),
+ *     SplitZip FP8 E5M2 83.561 GB/s dec (memcmp == 0),
+ *     Nibble-12b 4K d=128 attend v1 1-warp 4876.19 us (err = 1.043e-07),
+ *     v2 Split-K (32 CTAs x 4 warps) 45.45 us (107.28x vs v1, max_abs_err = 5.588e-09).
  *   - gb10_sm121: unverified_no_gpu
  *
  * DGX Spark (GB10 sm_121) constraints:
@@ -223,7 +225,7 @@ extern "C" __global__ void xeno_zipkv_attend_nibble12_kernel(
 }
 
 /* ============================================================================
- * v2 High-Throughput CUDA Kernels (STATUS: v2_unverified_no_gpu)
+ * v2 High-Throughput CUDA Kernels (STATUS: verified_t4_sm75)
  *   1. xeno_splitzip_bf16_decode_vec8_kernel:
  *      8 elements/thread, shared-memory 16B LUT, uint32 code load, uint2 sm load,
  *      128-bit coalesced uint4 store (vs scalar uint8/uint16 loads in v1).

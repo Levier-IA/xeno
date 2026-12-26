@@ -12,7 +12,6 @@ Zero PyTorch C++ extension build overhead; runs directly on GPU tensor data_ptr(
 from __future__ import annotations
 
 import ctypes
-import inspect
 import json
 import math
 import subprocess
@@ -60,8 +59,8 @@ def build_and_load_bridge() -> ctypes.CDLL:
 
 def calibrate_bf16_gpu(x_bf16: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Calibrate top-15 BF16 exponent codebook on GPU (returns e2c[256], c2e[16] uint8)."""
-    u16 = x_bf16.contiguous().view(torch.uint16).reshape(-1)
-    exps = ((u16 >> 7) & 0xFF).to(torch.int64)
+    raw = x_bf16.contiguous().view(torch.int16).reshape(-1).to(torch.int32)
+    exps = ((raw >> 7) & 0xFF).to(torch.int64)
     hist = torch.bincount(exps, minlength=256)
     top15 = torch.topk(hist, k=15).indices.to(torch.uint8)
     e2c = torch.full((256,), 15, dtype=torch.uint8, device=x_bf16.device)
@@ -101,15 +100,15 @@ class ZipKvGpuLayerSlab:
 
         self.k_codes = torch.empty((self.BHkv, max_seq, head_dim // 2), dtype=torch.uint8, device=device)
         self.k_sm = torch.empty((self.BHkv, max_seq, head_dim), dtype=torch.uint8, device=device)
-        self.k_ep = torch.empty((self.BHkv, self.esc_cap), dtype=torch.uint32, device=device)
+        self.k_ep = torch.empty((self.BHkv, self.esc_cap), dtype=torch.int32, device=device)
         self.k_ee = torch.empty((self.BHkv, self.esc_cap), dtype=torch.uint8, device=device)
-        self.k_ec = torch.zeros((self.BHkv,), dtype=torch.uint32, device=device)
+        self.k_ec = torch.zeros((self.BHkv,), dtype=torch.int32, device=device)
 
         self.v_codes = torch.empty((self.BHkv, max_seq, head_dim // 2), dtype=torch.uint8, device=device)
         self.v_sm = torch.empty((self.BHkv, max_seq, head_dim), dtype=torch.uint8, device=device)
-        self.v_ep = torch.empty((self.BHkv, self.esc_cap), dtype=torch.uint32, device=device)
+        self.v_ep = torch.empty((self.BHkv, self.esc_cap), dtype=torch.int32, device=device)
         self.v_ee = torch.empty((self.BHkv, self.esc_cap), dtype=torch.uint8, device=device)
-        self.v_ec = torch.zeros((self.BHkv,), dtype=torch.uint32, device=device)
+        self.v_ec = torch.zeros((self.BHkv,), dtype=torch.int32, device=device)
 
         self.k_e2c = torch.empty((256,), dtype=torch.uint8, device=device)
         self.k_c2e = torch.empty((16,), dtype=torch.uint8, device=device)
@@ -135,15 +134,15 @@ class ZipKvGpuLayerSlab:
 
     def append(self, k_bf16: torch.Tensor, v_bf16: torch.Tensor) -> None:
         n_new = int(k_bf16.shape[2])
-        k_u16 = k_bf16.contiguous().view(torch.uint16)
-        v_u16 = v_bf16.contiguous().view(torch.uint16)
+        k_c = k_bf16.contiguous()
+        v_c = v_bf16.contiguous()
         rc1 = self.lib.xeno_cuda_append_bf16_heads(
-            k_u16.data_ptr(), self.BHkv, n_new, self.cur_seq, self.max_seq, self.D,
+            k_c.data_ptr(), self.BHkv, n_new, self.cur_seq, self.max_seq, self.D,
             self.k_e2c.data_ptr(), self.k_codes.data_ptr(), self.k_sm.data_ptr(),
             self.k_ep.data_ptr(), self.k_ee.data_ptr(), self.k_ec.data_ptr(), self.esc_cap,
         )
         rc2 = self.lib.xeno_cuda_append_bf16_heads(
-            v_u16.data_ptr(), self.BHkv, n_new, self.cur_seq, self.max_seq, self.D,
+            v_c.data_ptr(), self.BHkv, n_new, self.cur_seq, self.max_seq, self.D,
             self.v_e2c.data_ptr(), self.v_codes.data_ptr(), self.v_sm.data_ptr(),
             self.v_ep.data_ptr(), self.v_ee.data_ptr(), self.v_ec.data_ptr(), self.esc_cap,
         )
@@ -167,17 +166,29 @@ class ZipKvGpuLayerSlab:
         return self.out_buf
 
     def used_kv_bytes(self) -> int:
-        k_esc = int(self.k_ec.sum().item())
-        v_esc = int(self.v_ec.sum().item())
+        k_esc = int(self.k_ec.to(torch.int64).sum().item())
+        v_esc = int(self.v_ec.to(torch.int64).sum().item())
         dense_per_seq = self.BHkv * self.cur_seq * (self.D + self.D // 2) * 2
         return dense_per_seq + (k_esc + v_esc) * 5
 
 
-def _sdpa_gqa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+def _probe_sdpa_enable_gqa(device: torch.device) -> bool:
+    """Probe whether F.scaled_dot_product_attention accepts enable_gqa (no inspect.signature for Py3.13 builtins)."""
+    try:
+        q = torch.zeros((1, 2, 1, 8), dtype=torch.float16, device=device)
+        k = torch.zeros((1, 1, 2, 8), dtype=torch.float16, device=device)
+        v = torch.zeros((1, 1, 2, 8), dtype=torch.float16, device=device)
+        _ = F.scaled_dot_product_attention(q, k, v, scale=0.25, enable_gqa=True)
+        return True
+    except TypeError:
+        return False
+
+
+def _sdpa_gqa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float, enable_gqa: bool) -> torch.Tensor:
     if k.shape[1] != q.shape[1]:
-        g = q.shape[1] // k.shape[1]
-        if "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters:
+        if enable_gqa:
             return F.scaled_dot_product_attention(q, k, v, scale=scale, enable_gqa=True)
+        g = q.shape[1] // k.shape[1]
         k = k.repeat_interleave(g, dim=1)
         v = v.repeat_interleave(g, dim=1)
     return F.scaled_dot_product_attention(q, k, v, scale=scale)
@@ -185,7 +196,7 @@ def _sdpa_gqa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -
 
 def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
     device = torch.device("cuda")
-    sdpa_has_gqa = "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+    sdpa_has_gqa = _probe_sdpa_enable_gqa(device)
     configs = [
         ("Qwen2.5-0.5B", 1, 14, 2, 64, 512, 16),
         ("Qwen2.5-0.5B", 1, 14, 2, 64, 4096, 32),
@@ -210,17 +221,17 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
         slab.reset_and_prefill(k, v)
         torch.cuda.synchronize()
 
-        ref = _sdpa_gqa(q, k.to(torch.bfloat16).to(torch.float16), v.to(torch.bfloat16).to(torch.float16), scale)
+        ref = _sdpa_gqa(q, k.to(torch.bfloat16).to(torch.float16), v.to(torch.bfloat16).to(torch.float16), scale, sdpa_has_gqa)
         got = slab.attend_one(q, scale)
         torch.cuda.synchronize()
         max_err = float((got - ref).abs().max().item())
 
         for _ in range(warm):
-            _ = _sdpa_gqa(q, k, v, scale)
+            _ = _sdpa_gqa(q, k, v, scale, sdpa_has_gqa)
         torch.cuda.synchronize()
         ev0.record()
         for _ in range(iters):
-            _ = _sdpa_gqa(q, k, v, scale)
+            _ = _sdpa_gqa(q, k, v, scale, sdpa_has_gqa)
         ev1.record()
         torch.cuda.synchronize()
         sdpa_us = ev0.elapsed_time(ev1) * 1e3 / iters
@@ -264,7 +275,10 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
     device = torch.device("cuda")
     tok = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16).to(device)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16).to(device)
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.float16).to(device)
     model.eval()
 
     prompt_txt = (
@@ -336,7 +350,8 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                     slabs[layer_idx] = slab
                     k_exp = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
                     v_exp = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
-                    ao = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True, scale=self_attn.scaling)
+                    scale = getattr(self_attn, "scaling", self_attn.head_dim ** -0.5)
+                    ao = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True, scale=scale)
                     ao = ao.transpose(1, 2).reshape(bsz, q_len, -1).contiguous()
                     return self_attn.o_proj(ao), None
 
@@ -349,7 +364,8 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 q, k = apply_rotary_pos_emb(q, k, cos, sin)
                 slab = slabs[layer_idx]
                 slab.append(k.to(torch.bfloat16), v.to(torch.bfloat16))
-                ao = slab.attend_one(q, self_attn.scaling)
+                scale = getattr(self_attn, "scaling", self_attn.head_dim ** -0.5)
+                ao = slab.attend_one(q, scale)
                 ao = ao.transpose(1, 2).reshape(bsz, 1, -1).contiguous()
                 return self_attn.o_proj(ao), None
 
