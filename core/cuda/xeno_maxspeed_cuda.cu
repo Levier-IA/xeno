@@ -35,15 +35,19 @@
  *     ultra_q4_full 335.45/274.32/223.00 tok/s (9.421x/7.469x/7.536x, greedy 75.0%/100.0%/100.0%);
  *     ultra_q4_win576 330.43/324.60/325.59 tok/s; ultra_q2_ceiling 351.28/318.29/345.27 tok/s;
  *     ultra_mix_q4attn_q2mlp NO-GO in raw PTQ (greedy 1.56%-3.12%, logit_cos 0.397-0.486).
- *   - gb10_sm121: verified_gb10_sm121 standalone (v1 f7487a6, NVIDIA GB10, 580.178.04, cc=12.1,
+ *   - gb10_sm121: verified_gb10_sm121 standalone (v1 f7487a6 + v2 Turbo b9bf7c1, NVIDIA GB10, 580.178.04, cc=12.1,
  *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
- *     sha256 dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f, GO=24 NO-GO=9 FAIL=0):
- *     W4A16 GEMV 4Kx4K B=1 58.734 us (3.841x, 571.3 GB/s), B=8 279.662 us (0.962x — cuBLAS at B>=4);
- *     SwiGLU B=1 36.105 us (2.206x, 482.8 GB/s); MLA Q4 evict50 1.794x-1.934x;
- *     DeltaNet BF16-state 12.35-51.24 us; Learned CDF u32 12.724 us (2.290x, 0 mismatches);
- *     ULTRA v1: Q2 4Kx4K 57.502 us (3.338x, 583.5 GB/s), Q2 lm_head 482.462 us (2.834x),
- *     RMSNorm+Q4 lm_head 642.510 us (2.080x), QKV 4.546x/4.069x, GQA Q4 win576 3.068x/3.120x.
- *   - ultra_v2_gb10_sm121: unverified_no_gpu (v2 Turbo 0-SMEM fast paths not yet rerun on GB10).
+ *     sha256 35c853076b206f88c786c261f39c785239553a3fd5844fe0a79ce77a70c0543d, GO=25 NO-GO=9 FAIL=0):
+ *     W4A16 GEMV 4Kx4K B=1 23.748 us (9.651x, 1412.9 GB/s), B=8 281.503 us (0.977x — cuBLAS at B>=4);
+ *     SwiGLU B=1 17.057 us (4.668x, 1022.0 GB/s); MLA Q4 evict50 1.822x-1.967x;
+ *     DeltaNet BF16-state 12.34-51.21 us; Learned CDF u32 12.828 us (2.284x, 0 mismatches).
+ *   - ultra_v2_gb10_sm121: verified_gb10_sm121 standalone (v2 Turbo b9bf7c1, NVIDIA GB10, 580.178.04, cc=12.1,
+ *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
+ *     sha256 35c853076b206f88c786c261f39c785239553a3fd5844fe0a79ce77a70c0543d, GO=25 NO-GO=9 FAIL=0):
+ *     Q4 GEMV 4Kx4K B=1 23.748 us (9.651x, 1412.9 GB/s), SwiGLU B=1 17.057 us (4.668x, 1022.0 GB/s);
+ *     Q2 4Kx4K 24.301 us (7.888x, 1380.8 GB/s), Q2 lm_head 197.584 us (6.819x, 1378.0 GB/s);
+ *     lm_head b1_q4_us 304.669 us (4.650x, 893.7 GB/s, cos=0.9957 vs fused 619.653 us, 2.286x);
+ *     RMSNorm+Q4 QKV 4.701x/4.077x; GQA Q4 win576 2.942x/2.948x; Learned CDF u32 12.828 us (2.284x).
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4d) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MAXSPEED_CUDA_MAIN -Icore \
  *            core/cuda/xeno_maxspeed_cuda.cu -o /tmp/bench_maxspeed_t4
@@ -1406,7 +1410,7 @@ extern "C" int xeno_cuda_learned_cdf_lookup_u32(
 }
 
 /* ============================================================================
- * 6b. ULTRA-SPEED Opt-In Lossy Kernels (unverified_no_gpu on T4 & GB10)
+ * 6b. ULTRA-SPEED Opt-In Lossy Kernels (verified_t4_sm75 & verified_gb10_sm121 standalone)
  *     1. Fused RMSNorm + Q4-SPEAR GEMV / QKV / SwiGLU
  *     2. Q2-SPEAR (2.25 bits/w RMS-Lloyd-Max) GEMV / QKV / SwiGLU
  *     3. GQA Q4-SPEAR KV cache (D in {64, 128}, 0.265625x) + O(1) window
