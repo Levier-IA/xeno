@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 POLICY_H = REPO_ROOT / "core" / "xeno_spear_policy.h"
 MAXSPEED_CU = REPO_ROOT / "core" / "cuda" / "xeno_maxspeed_cuda.cu"
 MAXSPEED_E2E = REPO_ROOT / "benchmarks" / "bench_t4_maxspeed_e2e.py"
+MAXSPEED_ULTRA_E2E = REPO_ROOT / "benchmarks" / "bench_t4_ultraspeed_e2e.py"
 
 C1 = 0.5
 C3 = 0.5
@@ -131,6 +132,21 @@ int main(void) {
     CHECK(fabsf(xeno_spear_silu_alg_fast_f32(0.0f)) < 1e-7f);
     CHECK(xeno_spear_silu_alg_fast_f32(4.0f) > 3.5f);
     CHECK(xeno_spear_silu_alg_fast_f32(-4.0f) < 0.0f);
+
+    /* 6. Q2-SPEAR RMS-Lloyd-Max codec symmetry, monotonicity, round-trip & safety */
+    float prev2 = -10.0f;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        float v = xeno_spear_dequant2_rms_f32(k, 1.0f);
+        float vr = xeno_spear_dequant2_rms_f32(3u - k, 1.0f);
+        CHECK(fabsf(v + vr) < 1e-6f);
+        CHECK(v > prev2);
+        prev2 = v;
+        CHECK(xeno_spear_quant2_rms_u8(v, 1.0f) == (uint8_t)k);
+    }
+    CHECK(xeno_spear_quant2_rms_u8(NAN, 1.0f) == 1u);
+    CHECK(xeno_spear_quant2_rms_u8(0.5f, 0.0f) == 1u);
+    CHECK(xeno_spear_quant2_rms_u8(0.5f, -1.0f) == 1u);
+    CHECK(xeno_spear_quant2_rms_u8(0.5f, INFINITY) == 1u);
     printf("SPEAR_POLICY_C99_OK err=%u\n", err);
     return 0;
 }
@@ -201,10 +217,91 @@ def test_spear_q4_vs_uniform_gaussian_and_mla() -> None:
     assert _cos(out_ref, out_ev) > 0.98
 
 
+def _spear_q2_quant_dequant(x: np.ndarray, group: int = 64) -> np.ndarray:
+    u = np.array([-3.0, -1.0, 1.0, 3.0], dtype=np.float32)
+    levels = u * (np.float32(0.44643) + np.float32(0.00635) * (u * u))
+    shape = x.shape
+    xg = x.reshape(-1, group).astype(np.float32)
+    rms = np.sqrt(np.mean(xg * xg, axis=1, keepdims=True) + np.float32(1e-12))
+    xn = xg / rms
+    q = np.where(xn < -0.98176, 0, np.where(xn < 0.0, 1, np.where(xn < 0.98176, 2, 3)))
+    return (levels[q] * rms).reshape(shape)
+
+
+def _uniform_q2_amax_quant_dequant(x: np.ndarray, group: int = 64) -> np.ndarray:
+    levels = np.array([-1.0, -1.0 / 3.0, 1.0 / 3.0, 1.0], dtype=np.float32)
+    shape = x.shape
+    xg = x.reshape(-1, group).astype(np.float32)
+    amax = np.max(np.abs(xg), axis=1, keepdims=True) + np.float32(1e-12)
+    xn = xg / amax
+    idx = np.argmin(np.abs(xn[:, :, None] - levels[None, None, :]), axis=-1)
+    return (levels[idx] * amax).reshape(shape)
+
+
+def test_spear_q2_rms_and_gqa_q4_kv_window() -> None:
+    rng = np.random.default_rng(20261226)
+    # 1. Q2-SPEAR footprint (2.25 bits/w at G=64 -> 0.140625x FP16)
+    assert (64 // 4 + 2) / (64 * 2) == 0.140625
+
+    x_g = rng.normal(0.0, 0.05, size=(512, 512)).astype(np.float32)
+    x_o = x_g.copy()
+    x_o.reshape(-1, 64)[:, 0] *= 3.5
+    x_l = rng.laplace(0.0, 0.05, size=(512, 512)).astype(np.float32)
+    for label, arr, min_cos in (("Gaussian", x_g, 0.935), ("Outlier3.5x", x_o, 0.90), ("Laplace", x_l, 0.90)):
+        c_sp = _cos(arr, _spear_q2_quant_dequant(arr, group=64))
+        c_un = _cos(arr, _uniform_q2_amax_quant_dequant(arr, group=64))
+        assert c_sp > min_cos, f"{label} Q2-SPEAR cos={c_sp:.6f} <= {min_cos}"
+        assert c_sp > c_un, f"{label} expected Q2-SPEAR ({c_sp:.6f}) > amax uniform Q2 ({c_un:.6f})"
+
+    # 2. int16 bit-exact packing round-trip matching uint16 bits
+    codes = rng.integers(0, 4, size=(64, 8), dtype=np.int32)
+    shifts = np.arange(8, dtype=np.int32) * 2
+    packed_i32 = (codes << shifts).sum(axis=-1, dtype=np.int32)
+    packed_i16 = ((packed_i32 + 32768) % 65536 - 32768).astype(np.int16)
+    roundtrip_u16 = packed_i16.view(np.uint16).astype(np.int32)
+    assert np.array_equal(roundtrip_u16, packed_i32)
+
+    # 3. GQA Q4-SPEAR KV (D in {64, 128}, 0.265625x FP16) attention cosine > 0.99
+    for d_head, hq in ((64, 14), (128, 8)):
+        assert (d_head // 2 + (d_head // 64) * 2) / (d_head * 2) == 0.265625
+        t_len = 256
+        q = rng.normal(0.0, 1.0, size=(hq, d_head)).astype(np.float32)
+        k = rng.normal(0.0, 0.25, size=(t_len, d_head)).astype(np.float32)
+        v = rng.normal(0.0, 0.25, size=(t_len, d_head)).astype(np.float32)
+        kq = _spear_q4_quant_dequant(k, group=64)
+        vq = _spear_q4_quant_dequant(v, group=64)
+        sc = float(1.0 / np.sqrt(d_head))
+        s_ref = (q @ k.T) * sc
+        w_ref = np.exp(s_ref - s_ref.max(axis=1, keepdims=True))
+        w_ref /= w_ref.sum(axis=1, keepdims=True)
+        o_ref = w_ref @ v
+        s_q4 = (q @ kq.T) * sc
+        w_q4 = np.exp(s_q4 - s_q4.max(axis=1, keepdims=True))
+        w_q4 /= w_q4.sum(axis=1, keepdims=True)
+        o_q4 = w_q4 @ vq
+        assert _cos(o_ref, o_q4) > 0.99
+
+    # 4. Sink+Recent O(1) window indexing rules
+    def _select_window(seq_len: int, sink: int = 64, recent: int = 512) -> list[int]:
+        if recent > 0 and seq_len > sink + recent:
+            n_tok = sink + recent
+            return [idx if idx < sink else (seq_len - recent + (idx - sink)) for idx in range(n_tok)]
+        return list(range(seq_len))
+
+    sel_long = _select_window(2048, 64, 512)
+    assert len(sel_long) == 576
+    assert len(set(sel_long)) == 576
+    assert min(sel_long) == 0 and max(sel_long) == 2047
+    assert sel_long[:64] == list(range(64)) and sel_long[64:] == list(range(1536, 2048))
+    assert _select_window(512, 64, 512) == list(range(512))
+    assert _select_window(576, 64, 512) == list(range(576))
+
+
 def test_maxspeed_cuda_invariants_and_e2e_ast() -> None:
     text = MAXSPEED_CU.read_text(encoding="utf-8")
     assert "SPDX-License-Identifier: MIT" in text
-    assert "unverified_no_gpu" in text
+    assert "ultra_speed_t4_sm75: unverified_no_gpu" in text
+    assert "gb10_sm121: unverified_no_gpu" in text
     code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(("*", "/*", "//"))]
     assert not any("cudaHostRegisterMapped" in ln for ln in code_lines)
     assert "stream_ptr" in text
@@ -217,7 +314,16 @@ def test_maxspeed_cuda_invariants_and_e2e_ast() -> None:
         "xeno_cuda_mla_q4_spear_attend_splitk_f32",
         "xeno_cuda_deltanet_verify_chunk_bf16state",
         "xeno_cuda_learned_cdf_lookup_u32",
+        "xeno_cuda_rmsnorm_q4_spear_gemv_f16",
+        "xeno_cuda_rmsnorm_q4_spear_qkv_f16",
+        "xeno_cuda_rmsnorm_q4_spear_swiglu_gemv_f16",
+        "xeno_cuda_q2_spear_gemv_f16",
+        "xeno_cuda_rmsnorm_q2_spear_qkv_f16",
+        "xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16",
+        "xeno_cuda_gqa_q4_spear_append",
+        "xeno_cuda_gqa_q4_spear_attend_splitk_f16",
     ):
         assert f'extern "C" int {sym}(' in text, f"Missing {sym}"
 
     ast.parse(MAXSPEED_E2E.read_text(encoding="utf-8"), filename=str(MAXSPEED_E2E))
+    ast.parse(MAXSPEED_ULTRA_E2E.read_text(encoding="utf-8"), filename=str(MAXSPEED_ULTRA_E2E))

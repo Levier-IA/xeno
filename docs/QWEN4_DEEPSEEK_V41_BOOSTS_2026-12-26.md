@@ -181,11 +181,19 @@ Séparation stricte : les chemins sans perte (`SplitZip-12b`, `xeno_deltanet_cud
 | `B=1, P=4096, +63` | `29.31` | **`120.36`** (**`4.107×`**) | `0.976275` | **`100.0%`** | `-1,153.1 MB` |
 | `B=8, P=512, +47` | `285.80` | `495.29` (`1.733×` vs `785.07` v4) | `0.968684` | **`100.0%`** | `-1,157.4 MB` |
 
+### C. Profil **ULTRA-SPEED** opt-in lossy (full focus `B=1` speed — `implemented_cpu_verified`, GPU **`unverified_no_gpu`**)
+Séparé des chemins sans perte et de `bench_t4_maxspeed_e2e.py`, [`core/xeno_spear_policy.h`](../core/xeno_spear_policy.h) + [`core/cuda/xeno_maxspeed_cuda.cu`](../core/cuda/xeno_maxspeed_cuda.cu) + [`benchmarks/bench_t4_ultraspeed_e2e.py`](../benchmarks/bench_t4_ultraspeed_e2e.py) ajoutent 8 noyaux CUDA opt-in :
+- **Fused `RMSNorm + Q4-SPEAR`**: `xeno_cuda_rmsnorm_q4_spear_gemv_f16` (`final_norm + lm_head`), `xeno_cuda_rmsnorm_q4_spear_qkv_f16` (`1` launch au lieu de `3`), `xeno_cuda_rmsnorm_q4_spear_swiglu_gemv_f16`.
+- **`Q2-SPEAR` (`2.25 bits/w`, `G=64`, ratio `0.140625×`, RMS-Lloyd-Max sans LUT)** : `xeno_cuda_q2_spear_gemv_f16`, `xeno_cuda_rmsnorm_q2_spear_qkv_f16`, `xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16`.
+- **`GQA Q4-SPEAR KV` (`D ∈ {64, 128}`, `0.265625×`) + fenêtre O(1) Sink+Recent** : `xeno_cuda_gqa_q4_spear_append` + `xeno_cuda_gqa_q4_spear_attend_splitk_f16` (Mode A `d_active_tokens`, Mode B `window_sink=64, window_recent=512`, Mode C full).
+- **3 profils E2E `Qwen2.5-0.5B-Instruct` (`CUDAGraph`, `B=1`)** : `ultra_q4_full`, `ultra_q4_win576`, `ultra_q2_ceiling`.
+
 ```bash
 # Build & bench standalone (ARCH=sm_75 sur T4 ou ARCH=sm_121 sur DGX Spark GB10)
 make -C core/cuda ARCH=sm_75 libxeno_maxspeed_cuda.so bench_maxspeed_cuda
 ./core/cuda/bench_maxspeed_cuda | tee /tmp/t4_maxspeed_cuda.json
 python3 benchmarks/bench_t4_maxspeed_e2e.py
+python3 benchmarks/bench_t4_ultraspeed_e2e.py
 ```
 
-*Statut : **`verified_t4_sm75`** (`367c188`, `22/22` PASS, `sha256: 19c606932aa69309d794ca6984fc779403cc61e70a82f36fbd84ae5033418862`) ; **`gb10_sm121`** reste **`unverified_no_gpu`**.*
+*Statut : MAX-SPEED **`verified_t4_sm75`** (`367c188`, `22/22` PASS, `sha256: 19c606932aa69309d794ca6984fc779403cc61e70a82f36fbd84ae5033418862`) ; ULTRA-SPEED **`ultra_speed_t4_sm75: unverified_no_gpu`** ; **`gb10_sm121: unverified_no_gpu`**.*

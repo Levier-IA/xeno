@@ -202,6 +202,31 @@ XENO_SP_HD int xeno_spear_learned_lookup_u32(
     return 0;
 }
 
+/* ============================================================================
+ * 6. LUT-Free 2-Bit RMS-Lloyd-Max Codec (Q2-SPEAR, 2.25 bits/w at G=64)
+ *    u = (q2 * 2) - 3 in {-3, -1, +1, +3}
+ *    g2(u) = u * (0.44643f + 0.00635f * u^2) -> +/-0.45278, +/-1.51074
+ *    Optimal decision threshold at ~0.98176 * rms_scale.
+ * ========================================================================== */
+
+#define XENO_SP_Q2_C1  0.44643f
+#define XENO_SP_Q2_C3  0.00635f
+#define XENO_SP_Q2_THR 0.98176f
+
+XENO_SP_HD float xeno_spear_dequant2_rms_f32(uint32_t q2, float rms_scale) {
+    const float u = (float)((int)(q2 & 3u) * 2 - 3);
+    return rms_scale * (u * (XENO_SP_Q2_C1 + XENO_SP_Q2_C3 * (u * u)));
+}
+
+XENO_SP_HD uint8_t xeno_spear_quant2_rms_u8(float x, float inv_rms) {
+    if (!isfinite(x) || !isfinite(inv_rms) || inv_rms <= 0.0f) return 1u;
+    const float v = x * inv_rms;
+    if (v < -XENO_SP_Q2_THR) return 0u;
+    if (v < 0.0f) return 1u;
+    if (v < XENO_SP_Q2_THR) return 2u;
+    return 3u;
+}
+
 #ifdef __cplusplus
 }
 #endif

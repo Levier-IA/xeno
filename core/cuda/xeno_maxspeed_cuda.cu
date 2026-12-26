@@ -20,15 +20,18 @@
  *     E2E Qwen2.5-0.5B Graph 152.14 / 137.99 / 120.36 / 495.29 tok/s
  *     (4.225x / 3.663x / 4.107x / 1.733x vs FP16 SDPA, 100.0% greedy agree,
  *     logit_cos 0.968-0.976, -120.3 to -1157.4 MB peak VRAM).
+ *   - ultra_speed_t4_sm75: unverified_no_gpu (new opt-in fused RMSNorm+Q4/Q2,
+ *     Q2-SPEAR 2.25 bits/w, and GQA Q4 KV + O(1) window kernels below).
  *   - gb10_sm121: unverified_no_gpu
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4d) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MAXSPEED_CUDA_MAIN -Icore \
  *            core/cuda/xeno_maxspeed_cuda.cu -o /tmp/bench_maxspeed_t4
  *
  * PRECISION & SCOPE:
- *   - OPT-IN BOUNDED-LOSSY: Q4-SPEAR GEMV, Fused SwiGLU, MLA Q4 c_KV, and
- *     DeltaNet BF16-state trade small bounded approximation error for maximum
- *     HBM bandwidth reduction. Strictly lossless defaults remain separate.
+ *   - OPT-IN BOUNDED-LOSSY: Q4-SPEAR GEMV, Fused SwiGLU, MLA Q4 c_KV,
+ *     DeltaNet BF16-state, ULTRA-SPEED fused RMSNorm+Q4/Q2, Q2-SPEAR, and
+ *     GQA Q4 KV trade bounded approximation error for maximum HBM bandwidth
+ *     reduction. Strictly lossless defaults remain separate.
  *   - 100% EXACT: xeno_cuda_learned_cdf_lookup_u32 (0 mismatches vs bsearch).
  *
  * DGX Spark (GB10 sm_121) & CUDA Graph constraints:
@@ -851,6 +854,1126 @@ extern "C" int xeno_cuda_learned_cdf_lookup_u32(
 }
 
 /* ============================================================================
+ * 6b. ULTRA-SPEED Opt-In Lossy Kernels (unverified_no_gpu on T4 & GB10)
+ *     1. Fused RMSNorm + Q4-SPEAR GEMV / QKV / SwiGLU
+ *     2. Q2-SPEAR (2.25 bits/w RMS-Lloyd-Max) GEMV / QKV / SwiGLU
+ *     3. GQA Q4-SPEAR KV cache (D in {64, 128}, 0.265625x) + O(1) window
+ * ========================================================================== */
+
+__device__ __forceinline__ void xeno_ms_compute_inv_rms(
+    const __half *__restrict__ d_x,
+    uint32_t B,
+    uint32_t K,
+    float norm_eps,
+    float *s_inv_rms,
+    float *s_wred
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const __half *xb = d_x + (size_t)b * (size_t)K;
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < K; i += 128u) {
+            float v = __half2float(xb[i]);
+            ss = fmaf(v, v, ss);
+        }
+        ss = xeno_ms_warp_sum(ss);
+        if (lane == 0u) s_wred[wid] = ss;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = s_wred[0] + s_wred[1] + s_wred[2] + s_wred[3];
+            s_inv_rms[b] = rsqrtf(tot / (float)K + norm_eps);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void xeno_rmsnorm_q4_spear_gemv_f16_kernel(
+    const __half   *__restrict__ d_x,
+    const __half   *__restrict__ d_norm_w,
+    float norm_eps,
+    const uint32_t *__restrict__ d_w_q4,
+    const __half   *__restrict__ d_w_scale,
+    const __half   *__restrict__ d_bias,
+    __half         *__restrict__ d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t m = blockIdx.x * 4u + wid;
+    int m_valid = (m < M);
+
+    uint32_t words_per_row = K >> 3;
+    uint32_t n_groups = K >> 6;
+    const uint32_t *w_row = m_valid ? (d_w_q4 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *s_row = m_valid ? (d_w_scale + (size_t)m * (size_t)n_groups) : nullptr;
+
+    __shared__ float s_x[XENO_MS_MAX_B][XENO_MS_TILE_K];
+    __shared__ float s_inv_rms[XENO_MS_MAX_B];
+    __shared__ float s_wred[4];
+
+    if (d_norm_w != nullptr) {
+        xeno_ms_compute_inv_rms(d_x, B, K, norm_eps, s_inv_rms, s_wred);
+    }
+
+    float acc[XENO_MS_MAX_B];
+    #pragma unroll
+    for (uint32_t b = 0u; b < XENO_MS_MAX_B; ++b) acc[b] = 0.0f;
+
+    uint32_t k_off = lane * 8u;
+    for (uint32_t k0 = 0u; k0 < K; k0 += XENO_MS_TILE_K) {
+        uint32_t tile_len = (k0 + XENO_MS_TILE_K <= K) ? XENO_MS_TILE_K : (K - k0);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const __half *xb = d_x + (size_t)b * (size_t)K + k0;
+            float ir = (d_norm_w != nullptr) ? s_inv_rms[b] : 1.0f;
+            for (uint32_t i = tid; i < tile_len; i += 128u) {
+                float xv = __half2float(xb[i]);
+                if (d_norm_w != nullptr) xv *= ir * __half2float(d_norm_w[k0 + i]);
+                s_x[b][i] = xv;
+            }
+        }
+        __syncthreads();
+
+        if (m_valid && k_off < tile_len) {
+            uint32_t k_idx = k0 + k_off;
+            uint32_t word = w_row[k_idx >> 3];
+            float sc = __half2float(s_row[k_idx >> 6]);
+            float w[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                w[i] = xeno_spear_dequant4_norm_f32((word >> (4 * i)) & 0x0Fu, sc);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial = fmaf(s_x[b][k_off + (uint32_t)i], w[i], partial);
+                }
+                acc[b] += partial;
+            }
+        }
+        __syncthreads();
+    }
+
+    float bias_val = (m_valid && d_bias != nullptr) ? __half2float(d_bias[m]) : 0.0f;
+    for (uint32_t b = 0u; b < B; ++b) {
+        float sum = xeno_ms_warp_sum(acc[b]);
+        if (m_valid && lane == 0u) {
+            d_y[(size_t)b * (size_t)M + m] = __float2half(sum + bias_val);
+        }
+    }
+}
+
+extern "C" __global__ void xeno_rmsnorm_q4_spear_qkv_f16_kernel(
+    const __half   *__restrict__ d_x,
+    const __half   *__restrict__ d_norm_w,
+    float norm_eps,
+    const uint32_t *__restrict__ d_w_qkv_q4,
+    const __half   *__restrict__ d_w_qkv_scale,
+    const __half   *__restrict__ d_bias_qkv,
+    __half         *__restrict__ d_yq,
+    __half         *__restrict__ d_yk,
+    __half         *__restrict__ d_yv,
+    uint32_t B,
+    uint32_t Mq,
+    uint32_t Mk,
+    uint32_t Mv,
+    uint32_t K
+) {
+    uint32_t M_tot = Mq + Mk + Mv;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t m = blockIdx.x * 4u + wid;
+    int m_valid = (m < M_tot);
+
+    uint32_t words_per_row = K >> 3;
+    uint32_t n_groups = K >> 6;
+    const uint32_t *w_row = m_valid ? (d_w_qkv_q4 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *s_row = m_valid ? (d_w_qkv_scale + (size_t)m * (size_t)n_groups) : nullptr;
+
+    __shared__ float s_x[XENO_MS_MAX_B][XENO_MS_TILE_K];
+    __shared__ float s_inv_rms[XENO_MS_MAX_B];
+    __shared__ float s_wred[4];
+
+    if (d_norm_w != nullptr) {
+        xeno_ms_compute_inv_rms(d_x, B, K, norm_eps, s_inv_rms, s_wred);
+    }
+
+    float acc[XENO_MS_MAX_B];
+    #pragma unroll
+    for (uint32_t b = 0u; b < XENO_MS_MAX_B; ++b) acc[b] = 0.0f;
+
+    uint32_t k_off = lane * 8u;
+    for (uint32_t k0 = 0u; k0 < K; k0 += XENO_MS_TILE_K) {
+        uint32_t tile_len = (k0 + XENO_MS_TILE_K <= K) ? XENO_MS_TILE_K : (K - k0);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const __half *xb = d_x + (size_t)b * (size_t)K + k0;
+            float ir = (d_norm_w != nullptr) ? s_inv_rms[b] : 1.0f;
+            for (uint32_t i = tid; i < tile_len; i += 128u) {
+                float xv = __half2float(xb[i]);
+                if (d_norm_w != nullptr) xv *= ir * __half2float(d_norm_w[k0 + i]);
+                s_x[b][i] = xv;
+            }
+        }
+        __syncthreads();
+
+        if (m_valid && k_off < tile_len) {
+            uint32_t k_idx = k0 + k_off;
+            uint32_t word = w_row[k_idx >> 3];
+            float sc = __half2float(s_row[k_idx >> 6]);
+            float w[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                w[i] = xeno_spear_dequant4_norm_f32((word >> (4 * i)) & 0x0Fu, sc);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial = fmaf(s_x[b][k_off + (uint32_t)i], w[i], partial);
+                }
+                acc[b] += partial;
+            }
+        }
+        __syncthreads();
+    }
+
+    float bias_val = (m_valid && d_bias_qkv != nullptr) ? __half2float(d_bias_qkv[m]) : 0.0f;
+    for (uint32_t b = 0u; b < B; ++b) {
+        float sum = xeno_ms_warp_sum(acc[b]);
+        if (m_valid && lane == 0u) {
+            __half out_h = __float2half(sum + bias_val);
+            if (m < Mq) {
+                d_yq[(size_t)b * (size_t)Mq + m] = out_h;
+            } else if (m < Mq + Mk) {
+                d_yk[(size_t)b * (size_t)Mk + (m - Mq)] = out_h;
+            } else {
+                d_yv[(size_t)b * (size_t)Mv + (m - Mq - Mk)] = out_h;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void xeno_rmsnorm_q4_spear_swiglu_gemv_f16_kernel(
+    const __half   *__restrict__ d_x,
+    const __half   *__restrict__ d_norm_w,
+    float norm_eps,
+    const uint32_t *__restrict__ d_w_gate_q4,
+    const __half   *__restrict__ d_w_gate_scale,
+    const uint32_t *__restrict__ d_w_up_q4,
+    const __half   *__restrict__ d_w_up_scale,
+    __half         *__restrict__ d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K,
+    int fast_act
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t m = blockIdx.x * 4u + wid;
+    int m_valid = (m < M);
+
+    uint32_t words_per_row = K >> 3;
+    uint32_t n_groups = K >> 6;
+    const uint32_t *wg_row = m_valid ? (d_w_gate_q4 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *sg_row = m_valid ? (d_w_gate_scale + (size_t)m * (size_t)n_groups) : nullptr;
+    const uint32_t *wu_row = m_valid ? (d_w_up_q4 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *su_row = m_valid ? (d_w_up_scale + (size_t)m * (size_t)n_groups) : nullptr;
+
+    __shared__ float s_x[XENO_MS_MAX_B][XENO_MS_TILE_K];
+    __shared__ float s_inv_rms[XENO_MS_MAX_B];
+    __shared__ float s_wred[4];
+
+    if (d_norm_w != nullptr) {
+        xeno_ms_compute_inv_rms(d_x, B, K, norm_eps, s_inv_rms, s_wred);
+    }
+
+    float g_acc[XENO_MS_MAX_B];
+    float u_acc[XENO_MS_MAX_B];
+    #pragma unroll
+    for (uint32_t b = 0u; b < XENO_MS_MAX_B; ++b) {
+        g_acc[b] = 0.0f;
+        u_acc[b] = 0.0f;
+    }
+
+    uint32_t k_off = lane * 8u;
+    for (uint32_t k0 = 0u; k0 < K; k0 += XENO_MS_TILE_K) {
+        uint32_t tile_len = (k0 + XENO_MS_TILE_K <= K) ? XENO_MS_TILE_K : (K - k0);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const __half *xb = d_x + (size_t)b * (size_t)K + k0;
+            float ir = (d_norm_w != nullptr) ? s_inv_rms[b] : 1.0f;
+            for (uint32_t i = tid; i < tile_len; i += 128u) {
+                float xv = __half2float(xb[i]);
+                if (d_norm_w != nullptr) xv *= ir * __half2float(d_norm_w[k0 + i]);
+                s_x[b][i] = xv;
+            }
+        }
+        __syncthreads();
+
+        if (m_valid && k_off < tile_len) {
+            uint32_t k_idx = k0 + k_off;
+            uint32_t wg_word = wg_row[k_idx >> 3];
+            uint32_t wu_word = wu_row[k_idx >> 3];
+            float scg = __half2float(sg_row[k_idx >> 6]);
+            float scu = __half2float(su_row[k_idx >> 6]);
+            float wg[8], wu[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                wg[i] = xeno_spear_dequant4_norm_f32((wg_word >> (4 * i)) & 0x0Fu, scg);
+                wu[i] = xeno_spear_dequant4_norm_f32((wu_word >> (4 * i)) & 0x0Fu, scu);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                float pg = 0.0f, pu = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float xv = s_x[b][k_off + (uint32_t)i];
+                    pg = fmaf(xv, wg[i], pg);
+                    pu = fmaf(xv, wu[i], pu);
+                }
+                g_acc[b] += pg;
+                u_acc[b] += pu;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        float gsum = xeno_ms_warp_sum(g_acc[b]);
+        float usum = xeno_ms_warp_sum(u_acc[b]);
+        if (m_valid && lane == 0u) {
+            float act = fast_act
+                ? xeno_spear_silu_alg_fast_f32(gsum)
+                : __fdividef(gsum, 1.0f + __expf(-gsum));
+            d_y[(size_t)b * (size_t)M + m] = __float2half(act * usum);
+        }
+    }
+}
+
+extern "C" __global__ void xeno_q2_spear_gemv_f16_kernel(
+    const __half   *__restrict__ d_x,
+    const __half   *__restrict__ d_norm_w,
+    float norm_eps,
+    const uint16_t *__restrict__ d_w_q2,        /* [M, K/8] (8x2-bit/word) */
+    const __half   *__restrict__ d_w_rms_scale, /* [M, K/64] */
+    const __half   *__restrict__ d_bias,
+    __half         *__restrict__ d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t m = blockIdx.x * 4u + wid;
+    int m_valid = (m < M);
+
+    uint32_t words_per_row = K >> 3;
+    uint32_t n_groups = K >> 6;
+    const uint16_t *w_row = m_valid ? (d_w_q2 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *s_row = m_valid ? (d_w_rms_scale + (size_t)m * (size_t)n_groups) : nullptr;
+
+    __shared__ float s_x[XENO_MS_MAX_B][XENO_MS_TILE_K];
+    __shared__ float s_inv_rms[XENO_MS_MAX_B];
+    __shared__ float s_wred[4];
+
+    if (d_norm_w != nullptr) {
+        xeno_ms_compute_inv_rms(d_x, B, K, norm_eps, s_inv_rms, s_wred);
+    }
+
+    float acc[XENO_MS_MAX_B];
+    #pragma unroll
+    for (uint32_t b = 0u; b < XENO_MS_MAX_B; ++b) acc[b] = 0.0f;
+
+    uint32_t k_off = lane * 8u;
+    for (uint32_t k0 = 0u; k0 < K; k0 += XENO_MS_TILE_K) {
+        uint32_t tile_len = (k0 + XENO_MS_TILE_K <= K) ? XENO_MS_TILE_K : (K - k0);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const __half *xb = d_x + (size_t)b * (size_t)K + k0;
+            float ir = (d_norm_w != nullptr) ? s_inv_rms[b] : 1.0f;
+            for (uint32_t i = tid; i < tile_len; i += 128u) {
+                float xv = __half2float(xb[i]);
+                if (d_norm_w != nullptr) xv *= ir * __half2float(d_norm_w[k0 + i]);
+                s_x[b][i] = xv;
+            }
+        }
+        __syncthreads();
+
+        if (m_valid && k_off < tile_len) {
+            uint32_t k_idx = k0 + k_off;
+            uint32_t word = (uint32_t)w_row[k_idx >> 3];
+            float sc = __half2float(s_row[k_idx >> 6]);
+            float w[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                w[i] = xeno_spear_dequant2_rms_f32((word >> (2 * i)) & 3u, sc);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial = fmaf(s_x[b][k_off + (uint32_t)i], w[i], partial);
+                }
+                acc[b] += partial;
+            }
+        }
+        __syncthreads();
+    }
+
+    float bias_val = (m_valid && d_bias != nullptr) ? __half2float(d_bias[m]) : 0.0f;
+    for (uint32_t b = 0u; b < B; ++b) {
+        float sum = xeno_ms_warp_sum(acc[b]);
+        if (m_valid && lane == 0u) {
+            d_y[(size_t)b * (size_t)M + m] = __float2half(sum + bias_val);
+        }
+    }
+}
+
+extern "C" __global__ void xeno_rmsnorm_q2_spear_qkv_f16_kernel(
+    const __half   *__restrict__ d_x,
+    const __half   *__restrict__ d_norm_w,
+    float norm_eps,
+    const uint16_t *__restrict__ d_w_qkv_q2,
+    const __half   *__restrict__ d_w_qkv_rms_scale,
+    const __half   *__restrict__ d_bias_qkv,
+    __half         *__restrict__ d_yq,
+    __half         *__restrict__ d_yk,
+    __half         *__restrict__ d_yv,
+    uint32_t B,
+    uint32_t Mq,
+    uint32_t Mk,
+    uint32_t Mv,
+    uint32_t K
+) {
+    uint32_t M_tot = Mq + Mk + Mv;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t m = blockIdx.x * 4u + wid;
+    int m_valid = (m < M_tot);
+
+    uint32_t words_per_row = K >> 3;
+    uint32_t n_groups = K >> 6;
+    const uint16_t *w_row = m_valid ? (d_w_qkv_q2 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *s_row = m_valid ? (d_w_qkv_rms_scale + (size_t)m * (size_t)n_groups) : nullptr;
+
+    __shared__ float s_x[XENO_MS_MAX_B][XENO_MS_TILE_K];
+    __shared__ float s_inv_rms[XENO_MS_MAX_B];
+    __shared__ float s_wred[4];
+
+    if (d_norm_w != nullptr) {
+        xeno_ms_compute_inv_rms(d_x, B, K, norm_eps, s_inv_rms, s_wred);
+    }
+
+    float acc[XENO_MS_MAX_B];
+    #pragma unroll
+    for (uint32_t b = 0u; b < XENO_MS_MAX_B; ++b) acc[b] = 0.0f;
+
+    uint32_t k_off = lane * 8u;
+    for (uint32_t k0 = 0u; k0 < K; k0 += XENO_MS_TILE_K) {
+        uint32_t tile_len = (k0 + XENO_MS_TILE_K <= K) ? XENO_MS_TILE_K : (K - k0);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const __half *xb = d_x + (size_t)b * (size_t)K + k0;
+            float ir = (d_norm_w != nullptr) ? s_inv_rms[b] : 1.0f;
+            for (uint32_t i = tid; i < tile_len; i += 128u) {
+                float xv = __half2float(xb[i]);
+                if (d_norm_w != nullptr) xv *= ir * __half2float(d_norm_w[k0 + i]);
+                s_x[b][i] = xv;
+            }
+        }
+        __syncthreads();
+
+        if (m_valid && k_off < tile_len) {
+            uint32_t k_idx = k0 + k_off;
+            uint32_t word = (uint32_t)w_row[k_idx >> 3];
+            float sc = __half2float(s_row[k_idx >> 6]);
+            float w[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                w[i] = xeno_spear_dequant2_rms_f32((word >> (2 * i)) & 3u, sc);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial = fmaf(s_x[b][k_off + (uint32_t)i], w[i], partial);
+                }
+                acc[b] += partial;
+            }
+        }
+        __syncthreads();
+    }
+
+    float bias_val = (m_valid && d_bias_qkv != nullptr) ? __half2float(d_bias_qkv[m]) : 0.0f;
+    for (uint32_t b = 0u; b < B; ++b) {
+        float sum = xeno_ms_warp_sum(acc[b]);
+        if (m_valid && lane == 0u) {
+            __half out_h = __float2half(sum + bias_val);
+            if (m < Mq) {
+                d_yq[(size_t)b * (size_t)Mq + m] = out_h;
+            } else if (m < Mq + Mk) {
+                d_yk[(size_t)b * (size_t)Mk + (m - Mq)] = out_h;
+            } else {
+                d_yv[(size_t)b * (size_t)Mv + (m - Mq - Mk)] = out_h;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void xeno_rmsnorm_q2_spear_swiglu_gemv_f16_kernel(
+    const __half   *__restrict__ d_x,
+    const __half   *__restrict__ d_norm_w,
+    float norm_eps,
+    const uint16_t *__restrict__ d_w_gate_q2,
+    const __half   *__restrict__ d_w_gate_rms_scale,
+    const uint16_t *__restrict__ d_w_up_q2,
+    const __half   *__restrict__ d_w_up_rms_scale,
+    __half         *__restrict__ d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K,
+    int fast_act
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t m = blockIdx.x * 4u + wid;
+    int m_valid = (m < M);
+
+    uint32_t words_per_row = K >> 3;
+    uint32_t n_groups = K >> 6;
+    const uint16_t *wg_row = m_valid ? (d_w_gate_q2 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *sg_row = m_valid ? (d_w_gate_rms_scale + (size_t)m * (size_t)n_groups) : nullptr;
+    const uint16_t *wu_row = m_valid ? (d_w_up_q2 + (size_t)m * (size_t)words_per_row) : nullptr;
+    const __half   *su_row = m_valid ? (d_w_up_rms_scale + (size_t)m * (size_t)n_groups) : nullptr;
+
+    __shared__ float s_x[XENO_MS_MAX_B][XENO_MS_TILE_K];
+    __shared__ float s_inv_rms[XENO_MS_MAX_B];
+    __shared__ float s_wred[4];
+
+    if (d_norm_w != nullptr) {
+        xeno_ms_compute_inv_rms(d_x, B, K, norm_eps, s_inv_rms, s_wred);
+    }
+
+    float g_acc[XENO_MS_MAX_B];
+    float u_acc[XENO_MS_MAX_B];
+    #pragma unroll
+    for (uint32_t b = 0u; b < XENO_MS_MAX_B; ++b) {
+        g_acc[b] = 0.0f;
+        u_acc[b] = 0.0f;
+    }
+
+    uint32_t k_off = lane * 8u;
+    for (uint32_t k0 = 0u; k0 < K; k0 += XENO_MS_TILE_K) {
+        uint32_t tile_len = (k0 + XENO_MS_TILE_K <= K) ? XENO_MS_TILE_K : (K - k0);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const __half *xb = d_x + (size_t)b * (size_t)K + k0;
+            float ir = (d_norm_w != nullptr) ? s_inv_rms[b] : 1.0f;
+            for (uint32_t i = tid; i < tile_len; i += 128u) {
+                float xv = __half2float(xb[i]);
+                if (d_norm_w != nullptr) xv *= ir * __half2float(d_norm_w[k0 + i]);
+                s_x[b][i] = xv;
+            }
+        }
+        __syncthreads();
+
+        if (m_valid && k_off < tile_len) {
+            uint32_t k_idx = k0 + k_off;
+            uint32_t wg_word = (uint32_t)wg_row[k_idx >> 3];
+            uint32_t wu_word = (uint32_t)wu_row[k_idx >> 3];
+            float scg = __half2float(sg_row[k_idx >> 6]);
+            float scu = __half2float(su_row[k_idx >> 6]);
+            float wg[8], wu[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                wg[i] = xeno_spear_dequant2_rms_f32((wg_word >> (2 * i)) & 3u, scg);
+                wu[i] = xeno_spear_dequant2_rms_f32((wu_word >> (2 * i)) & 3u, scu);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                float pg = 0.0f, pu = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float xv = s_x[b][k_off + (uint32_t)i];
+                    pg = fmaf(xv, wg[i], pg);
+                    pu = fmaf(xv, wu[i], pu);
+                }
+                g_acc[b] += pg;
+                u_acc[b] += pu;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        float gsum = xeno_ms_warp_sum(g_acc[b]);
+        float usum = xeno_ms_warp_sum(u_acc[b]);
+        if (m_valid && lane == 0u) {
+            float act = fast_act
+                ? xeno_spear_silu_alg_fast_f32(gsum)
+                : __fdividef(gsum, 1.0f + __expf(-gsum));
+            d_y[(size_t)b * (size_t)M + m] = __float2half(act * usum);
+        }
+    }
+}
+
+extern "C" __global__ void xeno_gqa_q4_spear_append_kernel(
+    const __half  *__restrict__ d_in_k,    /* [B, Hkv, n_new, D] */
+    const __half  *__restrict__ d_in_v,    /* [B, Hkv, n_new, D] */
+    uint32_t n_new,
+    const int32_t *__restrict__ d_cur_seq,
+    uint32_t t_start_val,
+    uint32_t max_seq,
+    uint8_t       *__restrict__ d_k_q4,    /* [B, Hkv, max_seq, D/2] */
+    __half        *__restrict__ d_k_sc,    /* [B, Hkv, max_seq, D/64] */
+    uint8_t       *__restrict__ d_v_q4,
+    __half        *__restrict__ d_v_sc,
+    uint32_t Hkv,
+    uint32_t D
+) {
+    uint32_t nt = blockIdx.x;
+    uint32_t hkv = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint32_t lane = threadIdx.x;
+
+    int32_t cur = d_cur_seq ? d_cur_seq[0] : (int32_t)t_start_val;
+    uint32_t t = ((cur < 0) ? 0u : (uint32_t)cur) + nt;
+    if (t >= max_seq) return;
+
+    size_t bh = (size_t)b * (size_t)Hkv + (size_t)hkv;
+    size_t in_base = (bh * (size_t)n_new + (size_t)nt) * (size_t)D;
+    size_t dst_tok = bh * (size_t)max_seq + (size_t)t;
+
+    if (D == 64u) {
+        uint32_t d0 = lane * 2u;
+        float k0 = __half2float(d_in_k[in_base + d0]);
+        float k1 = __half2float(d_in_k[in_base + d0 + 1u]);
+        float v0 = __half2float(d_in_v[in_base + d0]);
+        float v1 = __half2float(d_in_v[in_base + d0 + 1u]);
+
+        float kamax = fmaxf(fabsf(k0), fabsf(k1));
+        float vamax = fmaxf(fabsf(v0), fabsf(v1));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            kamax = fmaxf(kamax, __shfl_xor_sync(0xFFFFFFFFu, kamax, off));
+            vamax = fmaxf(vamax, __shfl_xor_sync(0xFFFFFFFFu, vamax, off));
+        }
+        float kinv = (kamax > 1.0e-12f) ? (1.0f / kamax) : 0.0f;
+        float vinv = (vamax > 1.0e-12f) ? (1.0f / vamax) : 0.0f;
+        uint8_t kq0 = xeno_spear_quant4_norm_u8(k0, kinv);
+        uint8_t kq1 = xeno_spear_quant4_norm_u8(k1, kinv);
+        uint8_t vq0 = xeno_spear_quant4_norm_u8(v0, vinv);
+        uint8_t vq1 = xeno_spear_quant4_norm_u8(v1, vinv);
+        d_k_q4[dst_tok * 32u + lane] = (uint8_t)((kq0 & 0x0Fu) | ((kq1 & 0x0Fu) << 4));
+        d_v_q4[dst_tok * 32u + lane] = (uint8_t)((vq0 & 0x0Fu) | ((vq1 & 0x0Fu) << 4));
+        if (lane == 0u) {
+            d_k_sc[dst_tok] = __float2half(kamax);
+            d_v_sc[dst_tok] = __float2half(vamax);
+        }
+    } else {
+        /* D == 128: half-warp (16 threads) = 1 exact 64-dim group */
+        uint32_t d0 = lane * 4u;
+        uint32_t grp = lane >> 4;
+        float k0 = __half2float(d_in_k[in_base + d0]);
+        float k1 = __half2float(d_in_k[in_base + d0 + 1u]);
+        float k2 = __half2float(d_in_k[in_base + d0 + 2u]);
+        float k3 = __half2float(d_in_k[in_base + d0 + 3u]);
+        float v0 = __half2float(d_in_v[in_base + d0]);
+        float v1 = __half2float(d_in_v[in_base + d0 + 1u]);
+        float v2 = __half2float(d_in_v[in_base + d0 + 2u]);
+        float v3 = __half2float(d_in_v[in_base + d0 + 3u]);
+
+        float kamax = fmaxf(fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(k2), fabsf(k3)));
+        float vamax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            kamax = fmaxf(kamax, __shfl_xor_sync(0xFFFFFFFFu, kamax, off));
+            vamax = fmaxf(vamax, __shfl_xor_sync(0xFFFFFFFFu, vamax, off));
+        }
+        float kinv = (kamax > 1.0e-12f) ? (1.0f / kamax) : 0.0f;
+        float vinv = (vamax > 1.0e-12f) ? (1.0f / vamax) : 0.0f;
+        uint16_t kp = (uint16_t)(
+            (xeno_spear_quant4_norm_u8(k0, kinv) & 0x0Fu) |
+            ((xeno_spear_quant4_norm_u8(k1, kinv) & 0x0Fu) << 4) |
+            ((xeno_spear_quant4_norm_u8(k2, kinv) & 0x0Fu) << 8) |
+            ((xeno_spear_quant4_norm_u8(k3, kinv) & 0x0Fu) << 12));
+        uint16_t vp = (uint16_t)(
+            (xeno_spear_quant4_norm_u8(v0, vinv) & 0x0Fu) |
+            ((xeno_spear_quant4_norm_u8(v1, vinv) & 0x0Fu) << 4) |
+            ((xeno_spear_quant4_norm_u8(v2, vinv) & 0x0Fu) << 8) |
+            ((xeno_spear_quant4_norm_u8(v3, vinv) & 0x0Fu) << 12));
+        ((uint16_t *)(d_k_q4 + dst_tok * 64u))[lane] = kp;
+        ((uint16_t *)(d_v_q4 + dst_tok * 64u))[lane] = vp;
+        if ((lane & 15u) == 0u) {
+            d_k_sc[dst_tok * 2u + grp] = __float2half(kamax);
+            d_v_sc[dst_tok * 2u + grp] = __float2half(vamax);
+        }
+    }
+}
+
+extern "C" __global__ void xeno_gqa_q4_spear_attend_splitk_kernel(
+    const __half  *__restrict__ d_q,             /* [B, Hq, D] */
+    const uint8_t *__restrict__ d_k_q4,          /* [B, Hkv, max_seq, D/2] */
+    const __half  *__restrict__ d_k_sc,          /* [B, Hkv, max_seq, D/64] */
+    const uint8_t *__restrict__ d_v_q4,
+    const __half  *__restrict__ d_v_sc,
+    const int32_t *__restrict__ d_active_tokens, /* optional [B, n_active] */
+    uint32_t n_active,
+    uint32_t window_sink,
+    uint32_t window_recent,
+    const int32_t *__restrict__ d_cur_seq,
+    uint32_t seq_len_val,
+    uint32_t max_seq,
+    uint32_t Hq,
+    uint32_t Hkv,
+    uint32_t D,
+    uint32_t num_splits,
+    float scale,
+    float         *__restrict__ d_part_o,        /* [B, Hq, num_splits, D] */
+    float         *__restrict__ d_part_m,        /* [B, Hq, num_splits] */
+    float         *__restrict__ d_part_l         /* [B, Hq, num_splits] */
+) {
+    uint32_t split_id = blockIdx.x;
+    uint32_t hq = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint32_t lane = threadIdx.x;
+
+    uint32_t q_per_kv = Hq / Hkv;
+    uint32_t hkv = hq / q_per_kv;
+
+    int32_t sl_raw = d_cur_seq ? d_cur_seq[0] : (int32_t)seq_len_val;
+    uint32_t seq_len = (sl_raw < 0) ? 0u : (uint32_t)sl_raw;
+    if (seq_len > max_seq) seq_len = max_seq;
+
+    int use_active = (d_active_tokens != nullptr && n_active > 0u);
+    int use_window = (!use_active && window_recent > 0u && seq_len > window_sink + window_recent);
+    uint32_t n_tok = use_active ? n_active : (use_window ? (window_sink + window_recent) : seq_len);
+
+    uint32_t per = (n_tok + num_splits - 1u) / num_splits;
+    uint32_t i0 = split_id * per;
+    uint32_t i1 = i0 + per;
+    if (i1 > n_tok) i1 = n_tok;
+
+    size_t bh = (size_t)b * (size_t)Hkv + (size_t)hkv;
+    size_t bq = (size_t)b * (size_t)Hq + (size_t)hq;
+    size_t pm_idx = (bq * (size_t)num_splits) + (size_t)split_id;
+    size_t po_base = pm_idx * (size_t)D;
+
+    if (i0 >= i1) {
+        if (lane == 0u) {
+            d_part_m[pm_idx] = -1.0e30f;
+            d_part_l[pm_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const uint8_t *kq_b = d_k_q4 + bh * (size_t)max_seq * (size_t)(D >> 1);
+    const __half  *ks_b = d_k_sc + bh * (size_t)max_seq * (size_t)(D >> 6);
+    const uint8_t *vq_b = d_v_q4 + bh * (size_t)max_seq * (size_t)(D >> 1);
+    const __half  *vs_b = d_v_sc + bh * (size_t)max_seq * (size_t)(D >> 6);
+    const int32_t *act_b = use_active ? (d_active_tokens + (size_t)b * (size_t)n_active) : nullptr;
+
+    float m_run = -1.0e30f;
+    float l_run = 0.0f;
+
+    if (D == 64u) {
+        uint32_t d0 = lane * 2u;
+        float q0 = __half2float(d_q[bq * 64u + d0]);
+        float q1 = __half2float(d_q[bq * 64u + d0 + 1u]);
+        float a0 = 0.0f, a1 = 0.0f;
+
+        for (uint32_t idx = i0; idx < i1; ++idx) {
+            int32_t t_i;
+            if (use_active) t_i = act_b[idx];
+            else if (use_window) t_i = (idx < window_sink) ? (int32_t)idx : (int32_t)(seq_len - window_recent + (idx - window_sink));
+            else t_i = (int32_t)idx;
+            if (t_i < 0 || (uint32_t)t_i >= seq_len) continue;
+            uint32_t t = (uint32_t)t_i;
+
+            uint32_t kp = (uint32_t)kq_b[(size_t)t * 32u + lane];
+            float ksc = __half2float(ks_b[t]);
+            float dot = fmaf(q0, xeno_spear_dequant4_norm_f32(kp & 0x0Fu, ksc),
+                             q1 * xeno_spear_dequant4_norm_f32((kp >> 4) & 0x0Fu, ksc));
+            dot = xeno_ms_warp_sum(dot) * scale;
+            dot = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+            float m_new = fmaxf(m_run, dot);
+            float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
+            float p = __expf(dot - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+
+            uint32_t vp = (uint32_t)vq_b[(size_t)t * 32u + lane];
+            float vsc = __half2float(vs_b[t]);
+            a0 = fmaf(p, xeno_spear_dequant4_norm_f32(vp & 0x0Fu, vsc), a0 * alpha);
+            a1 = fmaf(p, xeno_spear_dequant4_norm_f32((vp >> 4) & 0x0Fu, vsc), a1 * alpha);
+        }
+        d_part_o[po_base + d0] = a0;
+        d_part_o[po_base + d0 + 1u] = a1;
+    } else {
+        uint32_t d0 = lane * 4u;
+        uint32_t grp = lane >> 4;
+        float q0 = __half2float(d_q[bq * 128u + d0]);
+        float q1 = __half2float(d_q[bq * 128u + d0 + 1u]);
+        float q2 = __half2float(d_q[bq * 128u + d0 + 2u]);
+        float q3 = __half2float(d_q[bq * 128u + d0 + 3u]);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        for (uint32_t idx = i0; idx < i1; ++idx) {
+            int32_t t_i;
+            if (use_active) t_i = act_b[idx];
+            else if (use_window) t_i = (idx < window_sink) ? (int32_t)idx : (int32_t)(seq_len - window_recent + (idx - window_sink));
+            else t_i = (int32_t)idx;
+            if (t_i < 0 || (uint32_t)t_i >= seq_len) continue;
+            uint32_t t = (uint32_t)t_i;
+
+            uint32_t kp = (uint32_t)((const uint16_t *)(kq_b + (size_t)t * 64u))[lane];
+            float ksc = __half2float(ks_b[(size_t)t * 2u + grp]);
+            float dot = q0 * xeno_spear_dequant4_norm_f32(kp & 0x0Fu, ksc);
+            dot = fmaf(q1, xeno_spear_dequant4_norm_f32((kp >> 4) & 0x0Fu, ksc), dot);
+            dot = fmaf(q2, xeno_spear_dequant4_norm_f32((kp >> 8) & 0x0Fu, ksc), dot);
+            dot = fmaf(q3, xeno_spear_dequant4_norm_f32((kp >> 12) & 0x0Fu, ksc), dot);
+            dot = xeno_ms_warp_sum(dot) * scale;
+            dot = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+            float m_new = fmaxf(m_run, dot);
+            float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
+            float p = __expf(dot - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+
+            uint32_t vp = (uint32_t)((const uint16_t *)(vq_b + (size_t)t * 64u))[lane];
+            float vsc = __half2float(vs_b[(size_t)t * 2u + grp]);
+            a0 = fmaf(p, xeno_spear_dequant4_norm_f32(vp & 0x0Fu, vsc), a0 * alpha);
+            a1 = fmaf(p, xeno_spear_dequant4_norm_f32((vp >> 4) & 0x0Fu, vsc), a1 * alpha);
+            a2 = fmaf(p, xeno_spear_dequant4_norm_f32((vp >> 8) & 0x0Fu, vsc), a2 * alpha);
+            a3 = fmaf(p, xeno_spear_dequant4_norm_f32((vp >> 12) & 0x0Fu, vsc), a3 * alpha);
+        }
+        d_part_o[po_base + d0] = a0;
+        d_part_o[po_base + d0 + 1u] = a1;
+        d_part_o[po_base + d0 + 2u] = a2;
+        d_part_o[po_base + d0 + 3u] = a3;
+    }
+
+    if (lane == 0u) {
+        d_part_m[pm_idx] = m_run;
+        d_part_l[pm_idx] = l_run;
+    }
+}
+
+extern "C" __global__ void xeno_gqa_q4_spear_reduce_kernel(
+    const float *__restrict__ d_part_o,
+    const float *__restrict__ d_part_m,
+    const float *__restrict__ d_part_l,
+    uint32_t Hq,
+    uint32_t D,
+    uint32_t num_splits,
+    __half      *__restrict__ d_out
+) {
+    uint32_t hq = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+
+    size_t bq = (size_t)b * (size_t)Hq + (size_t)hq;
+    size_t pm_base = bq * (size_t)num_splits;
+
+    float m_max = -1.0e30f;
+    for (uint32_t s = 0u; s < num_splits; ++s) {
+        float ls = d_part_l[pm_base + s];
+        if (ls > 0.0f) m_max = fmaxf(m_max, d_part_m[pm_base + s]);
+    }
+    float l_tot = 0.0f;
+    for (uint32_t s = 0u; s < num_splits; ++s) {
+        float ls = d_part_l[pm_base + s];
+        if (ls > 0.0f) l_tot += ls * __expf(d_part_m[pm_base + s] - m_max);
+    }
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+
+    uint32_t per_lane = D >> 5; /* 2 for D=64, 4 for D=128 */
+    for (uint32_t i = 0u; i < per_lane; ++i) {
+        uint32_t d = lane * per_lane + i;
+        float acc = 0.0f;
+        for (uint32_t s = 0u; s < num_splits; ++s) {
+            float ls = d_part_l[pm_base + s];
+            if (ls > 0.0f) {
+                float w = __expf(d_part_m[pm_base + s] - m_max);
+                acc = fmaf(w, d_part_o[(pm_base + s) * (size_t)D + d], acc);
+            }
+        }
+        d_out[bq * (size_t)D + d] = __float2half(acc * inv_l);
+    }
+}
+
+extern "C" int xeno_cuda_rmsnorm_q4_spear_gemv_f16(
+    const void *d_x,
+    const void *d_norm_w,
+    float norm_eps,
+    const uint32_t *d_w_q4,
+    const void *d_w_scale,
+    const void *d_bias,
+    void *d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K,
+    void *stream_ptr
+) {
+    if (!d_x || !d_w_q4 || !d_w_scale || !d_y ||
+        B == 0u || B > XENO_MS_MAX_B || M == 0u || K == 0u || (K & 63u) != 0u) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    uint32_t blocks = (M + 3u) / 4u;
+    xeno_rmsnorm_q4_spear_gemv_f16_kernel<<<blocks, 128u, 0, stream>>>(
+        (const __half *)d_x, (const __half *)d_norm_w, norm_eps,
+        d_w_q4, (const __half *)d_w_scale, (const __half *)d_bias,
+        (__half *)d_y, B, M, K
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int xeno_cuda_rmsnorm_q4_spear_qkv_f16(
+    const void *d_x,
+    const void *d_norm_w,
+    float norm_eps,
+    const uint32_t *d_w_qkv_q4,
+    const void *d_w_qkv_scale,
+    const void *d_bias_qkv,
+    void *d_yq,
+    void *d_yk,
+    void *d_yv,
+    uint32_t B,
+    uint32_t Mq,
+    uint32_t Mk,
+    uint32_t Mv,
+    uint32_t K,
+    void *stream_ptr
+) {
+    if (!d_x || !d_w_qkv_q4 || !d_w_qkv_scale || !d_yq || !d_yk || !d_yv ||
+        B == 0u || B > XENO_MS_MAX_B || Mq == 0u || Mk == 0u || Mv == 0u ||
+        K == 0u || (K & 63u) != 0u) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    uint32_t blocks = (Mq + Mk + Mv + 3u) / 4u;
+    xeno_rmsnorm_q4_spear_qkv_f16_kernel<<<blocks, 128u, 0, stream>>>(
+        (const __half *)d_x, (const __half *)d_norm_w, norm_eps,
+        d_w_qkv_q4, (const __half *)d_w_qkv_scale, (const __half *)d_bias_qkv,
+        (__half *)d_yq, (__half *)d_yk, (__half *)d_yv, B, Mq, Mk, Mv, K
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int xeno_cuda_rmsnorm_q4_spear_swiglu_gemv_f16(
+    const void *d_x,
+    const void *d_norm_w,
+    float norm_eps,
+    const uint32_t *d_w_gate_q4,
+    const void *d_w_gate_scale,
+    const uint32_t *d_w_up_q4,
+    const void *d_w_up_scale,
+    void *d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K,
+    int fast_act,
+    void *stream_ptr
+) {
+    if (!d_x || !d_w_gate_q4 || !d_w_gate_scale || !d_w_up_q4 || !d_w_up_scale || !d_y ||
+        B == 0u || B > XENO_MS_MAX_B || M == 0u || K == 0u || (K & 63u) != 0u) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    uint32_t blocks = (M + 3u) / 4u;
+    xeno_rmsnorm_q4_spear_swiglu_gemv_f16_kernel<<<blocks, 128u, 0, stream>>>(
+        (const __half *)d_x, (const __half *)d_norm_w, norm_eps,
+        d_w_gate_q4, (const __half *)d_w_gate_scale,
+        d_w_up_q4, (const __half *)d_w_up_scale, (__half *)d_y,
+        B, M, K, fast_act
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int xeno_cuda_q2_spear_gemv_f16(
+    const void *d_x,
+    const void *d_norm_w,
+    float norm_eps,
+    const uint16_t *d_w_q2,
+    const void *d_w_rms_scale,
+    const void *d_bias,
+    void *d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K,
+    void *stream_ptr
+) {
+    if (!d_x || !d_w_q2 || !d_w_rms_scale || !d_y ||
+        B == 0u || B > XENO_MS_MAX_B || M == 0u || K == 0u || (K & 63u) != 0u) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    uint32_t blocks = (M + 3u) / 4u;
+    xeno_q2_spear_gemv_f16_kernel<<<blocks, 128u, 0, stream>>>(
+        (const __half *)d_x, (const __half *)d_norm_w, norm_eps,
+        d_w_q2, (const __half *)d_w_rms_scale, (const __half *)d_bias,
+        (__half *)d_y, B, M, K
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int xeno_cuda_rmsnorm_q2_spear_qkv_f16(
+    const void *d_x,
+    const void *d_norm_w,
+    float norm_eps,
+    const uint16_t *d_w_qkv_q2,
+    const void *d_w_qkv_rms_scale,
+    const void *d_bias_qkv,
+    void *d_yq,
+    void *d_yk,
+    void *d_yv,
+    uint32_t B,
+    uint32_t Mq,
+    uint32_t Mk,
+    uint32_t Mv,
+    uint32_t K,
+    void *stream_ptr
+) {
+    if (!d_x || !d_w_qkv_q2 || !d_w_qkv_rms_scale || !d_yq || !d_yk || !d_yv ||
+        B == 0u || B > XENO_MS_MAX_B || Mq == 0u || Mk == 0u || Mv == 0u ||
+        K == 0u || (K & 63u) != 0u) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    uint32_t blocks = (Mq + Mk + Mv + 3u) / 4u;
+    xeno_rmsnorm_q2_spear_qkv_f16_kernel<<<blocks, 128u, 0, stream>>>(
+        (const __half *)d_x, (const __half *)d_norm_w, norm_eps,
+        d_w_qkv_q2, (const __half *)d_w_qkv_rms_scale, (const __half *)d_bias_qkv,
+        (__half *)d_yq, (__half *)d_yk, (__half *)d_yv, B, Mq, Mk, Mv, K
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int xeno_cuda_rmsnorm_q2_spear_swiglu_gemv_f16(
+    const void *d_x,
+    const void *d_norm_w,
+    float norm_eps,
+    const uint16_t *d_w_gate_q2,
+    const void *d_w_gate_rms_scale,
+    const uint16_t *d_w_up_q2,
+    const void *d_w_up_rms_scale,
+    void *d_y,
+    uint32_t B,
+    uint32_t M,
+    uint32_t K,
+    int fast_act,
+    void *stream_ptr
+) {
+    if (!d_x || !d_w_gate_q2 || !d_w_gate_rms_scale || !d_w_up_q2 || !d_w_up_rms_scale || !d_y ||
+        B == 0u || B > XENO_MS_MAX_B || M == 0u || K == 0u || (K & 63u) != 0u) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    uint32_t blocks = (M + 3u) / 4u;
+    xeno_rmsnorm_q2_spear_swiglu_gemv_f16_kernel<<<blocks, 128u, 0, stream>>>(
+        (const __half *)d_x, (const __half *)d_norm_w, norm_eps,
+        d_w_gate_q2, (const __half *)d_w_gate_rms_scale,
+        d_w_up_q2, (const __half *)d_w_up_rms_scale, (__half *)d_y,
+        B, M, K, fast_act
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int xeno_cuda_gqa_q4_spear_append(
+    const void *d_in_k,
+    const void *d_in_v,
+    uint32_t n_new,
+    int32_t *d_cur_seq,
+    uint32_t t_start_val,
+    int advance_cur_seq,
+    uint32_t max_seq,
+    uint8_t *d_k_q4,
+    void *d_k_sc,
+    uint8_t *d_v_q4,
+    void *d_v_sc,
+    uint32_t B,
+    uint32_t Hkv,
+    uint32_t D,
+    void *stream_ptr
+) {
+    if (!d_in_k || !d_in_v || !d_k_q4 || !d_k_sc || !d_v_q4 || !d_v_sc ||
+        B == 0u || Hkv == 0u || n_new == 0u || max_seq == 0u ||
+        (D != 64u && D != 128u)) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    dim3 grid(n_new, Hkv, B);
+    xeno_gqa_q4_spear_append_kernel<<<grid, 32u, 0, stream>>>(
+        (const __half *)d_in_k, (const __half *)d_in_v, n_new,
+        d_cur_seq, t_start_val, max_seq,
+        d_k_q4, (__half *)d_k_sc, d_v_q4, (__half *)d_v_sc, Hkv, D
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+    if (d_cur_seq && advance_cur_seq) {
+        xeno_ms_inc_cur_seq_kernel<<<1u, 1u, 0, stream>>>(d_cur_seq, (int32_t)n_new);
+        err = cudaGetLastError();
+    }
+    return (int)err;
+}
+
+extern "C" int xeno_cuda_gqa_q4_spear_attend_splitk_f16(
+    const void *d_q,
+    const uint8_t *d_k_q4,
+    const void *d_k_sc,
+    const uint8_t *d_v_q4,
+    const void *d_v_sc,
+    const int32_t *d_active_tokens,
+    uint32_t n_active,
+    uint32_t window_sink,
+    uint32_t window_recent,
+    const int32_t *d_cur_seq,
+    uint32_t seq_len_val,
+    uint32_t max_seq,
+    uint32_t B,
+    uint32_t Hq,
+    uint32_t Hkv,
+    uint32_t D,
+    uint32_t num_splits,
+    float scale,
+    float *d_part_o,
+    float *d_part_m,
+    float *d_part_l,
+    void *d_out,
+    void *stream_ptr
+) {
+    if (!d_q || !d_k_q4 || !d_k_sc || !d_v_q4 || !d_v_sc ||
+        !d_part_o || !d_part_m || !d_part_l || !d_out ||
+        B == 0u || Hq == 0u || Hkv == 0u || (Hq % Hkv) != 0u ||
+        max_seq == 0u || num_splits == 0u || (D != 64u && D != 128u)) {
+        return -1;
+    }
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    dim3 grid(num_splits, Hq, B);
+    xeno_gqa_q4_spear_attend_splitk_kernel<<<grid, 32u, 0, stream>>>(
+        (const __half *)d_q, d_k_q4, (const __half *)d_k_sc,
+        d_v_q4, (const __half *)d_v_sc, d_active_tokens, n_active,
+        window_sink, window_recent, d_cur_seq, seq_len_val, max_seq,
+        Hq, Hkv, D, num_splits, scale, d_part_o, d_part_m, d_part_l
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+
+    dim3 rgrid(Hq, B);
+    xeno_gqa_q4_spear_reduce_kernel<<<rgrid, 32u, 0, stream>>>(
+        d_part_o, d_part_m, d_part_l, Hq, D, num_splits, (__half *)d_out
+    );
+    return (int)cudaGetLastError();
+}
+
+/* ============================================================================
  * 7. Standalone Benchmark Harness (-DXENO_MAXSPEED_CUDA_MAIN)
  * ========================================================================== */
 
@@ -939,22 +2062,59 @@ static void quant_pack_matrix(
     const std::vector<float> &w, uint32_t M, uint32_t K,
     std::vector<uint32_t> &q4, std::vector<__half> &sc
 ) {
+    float lv[16], thr[15];
+    for (uint32_t k = 0u; k < 16u; ++k) lv[k] = xeno_spear_dequant4_norm_f32(k, 1.0f);
+    for (uint32_t k = 0u; k < 15u; ++k) thr[k] = 0.5f * (lv[k] + lv[k + 1u]);
+
     uint32_t words = K >> 3, groups = K >> 6;
     q4.assign((size_t)M * words, 0u);
     sc.resize((size_t)M * groups);
     for (uint32_t m = 0u; m < M; ++m) {
         for (uint32_t g = 0u; g < groups; ++g) {
+            const float *src = w.data() + (size_t)m * K + g * 64u;
             float amax = 0.0f;
-            for (uint32_t i = 0u; i < 64u; ++i) amax = fmaxf(amax, fabsf(w[(size_t)m * K + g * 64u + i]));
+            for (uint32_t i = 0u; i < 64u; ++i) amax = fmaxf(amax, fabsf(src[i]));
             sc[(size_t)m * groups + g] = __float2half(amax);
             float inv = (amax > 1e-12f) ? (1.0f / amax) : 0.0f;
             for (uint32_t wi = 0u; wi < 8u; ++wi) {
                 uint32_t word = 0u;
                 for (uint32_t ni = 0u; ni < 8u; ++ni) {
-                    uint8_t q = xeno_spear_quant4_norm_u8(w[(size_t)m * K + g * 64u + wi * 8u + ni], inv);
-                    word |= ((uint32_t)q) << (4u * ni);
+                    float v = src[wi * 8u + ni] * inv;
+                    uint32_t q = 0u;
+                    if (v >= thr[7]) q += 8u;
+                    if (v >= thr[(q == 0u) ? 3 : 11]) q += 4u;
+                    if (v >= thr[q + 1u]) q += 2u;
+                    if (q < 15u && v >= thr[q]) q += 1u;
+                    word |= (q & 0x0Fu) << (4u * ni);
                 }
                 q4[(size_t)m * words + g * 8u + wi] = word;
+            }
+        }
+    }
+}
+
+static void quant_pack_q2_matrix(
+    const std::vector<float> &w, uint32_t M, uint32_t K,
+    std::vector<uint16_t> &q2, std::vector<__half> &sc
+) {
+    uint32_t words = K >> 3, groups = K >> 6;
+    q2.assign((size_t)M * words, 0u);
+    sc.resize((size_t)M * groups);
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t g = 0u; g < groups; ++g) {
+            const float *src = w.data() + (size_t)m * K + g * 64u;
+            float ss = 0.0f;
+            for (uint32_t i = 0u; i < 64u; ++i) ss = fmaf(src[i], src[i], ss);
+            float rms = sqrtf(ss * (1.0f / 64.0f) + 1e-12f);
+            sc[(size_t)m * groups + g] = __float2half(rms);
+            float inv = 1.0f / rms;
+            for (uint32_t wi = 0u; wi < 8u; ++wi) {
+                uint16_t word = 0u;
+                for (uint32_t ni = 0u; ni < 8u; ++ni) {
+                    uint8_t q = xeno_spear_quant2_rms_u8(src[wi * 8u + ni], inv);
+                    word |= (uint16_t)(((uint16_t)q) << (2u * ni));
+                }
+                q2[(size_t)m * words + g * 8u + wi] = word;
             }
         }
     }
@@ -1254,11 +2414,294 @@ int main(void) {
     for (uint32_t i = 0; i < N_Q; ++i) if (h_bs[i] != h_lc[i]) ++mm;
 
     printf("  \"learned_cdf_u32\": {\"n_keys\": %u, \"n_queries\": %u, \"exact_err\": %u, "
-           "\"bsearch_us\": %.3f, \"learned_us\": %.3f, \"speedup\": %.4f, \"mismatches\": %u}\n}\n",
+           "\"bsearch_us\": %.3f, \"learned_us\": %.3f, \"speedup\": %.4f, \"mismatches\": %u},\n",
            N_KEYS, N_Q, exact_err, bs_ms * 1000.0f / 30.0f, lc_ms * 1000.0f / 30.0f,
            (lc_ms > 0.0f) ? (bs_ms / lc_ms) : 0.0f, mm);
 
     cudaFree(d_keys); cudaFree(d_qs); cudaFree(d_bs); cudaFree(d_lc);
+
+    /* 5. ULTRA-SPEED Opt-In Lossy Micro-Benchmarks */
+    printf("  \"ultra_speed\": {\n");
+
+    /* 5a. Q2-SPEAR GEMV (2.25 bits/w, ratio 0.140625) */
+    printf("    \"q2_spear_gemv\": [\n");
+    struct Q2cfg { uint32_t M, K, B; };
+    Q2cfg q2cfgs[2] = {{4096u, 4096u, 1u}, {151936u, 896u, 1u}};
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t M = q2cfgs[ci].M, K = q2cfgs[ci].K, B_g = q2cfgs[ci].B;
+        std::vector<float> hx((size_t)B_g * K), hw((size_t)M * K);
+        for (auto &v : hx) v = ms_randn(0.5f);
+        for (auto &v : hw) v = ms_randn(0.05f);
+        std::vector<__half> hx_h(hx.size()), hw_h(hw.size());
+        for (size_t i = 0; i < hx.size(); ++i) hx_h[i] = __float2half(hx[i]);
+        for (size_t i = 0; i < hw.size(); ++i) hw_h[i] = __float2half(hw[i]);
+        std::vector<uint16_t> wq2; std::vector<__half> wsc;
+        quant_pack_q2_matrix(hw, M, K, wq2, wsc);
+
+        __half *dx, *dw, *dy_ref, *dy_q2, *ds;
+        uint16_t *dq2;
+        MS_CHECK(cudaMalloc(&dx, hx_h.size() * 2));
+        MS_CHECK(cudaMalloc(&dw, hw_h.size() * 2));
+        MS_CHECK(cudaMalloc(&dy_ref, (size_t)B_g * M * 2));
+        MS_CHECK(cudaMalloc(&dy_q2, (size_t)B_g * M * 2));
+        MS_CHECK(cudaMalloc(&dq2, wq2.size() * 2));
+        MS_CHECK(cudaMalloc(&ds, wsc.size() * 2));
+        MS_CHECK(cudaMemcpy(dx, hx_h.data(), hx_h.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dw, hw_h.data(), hw_h.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dq2, wq2.data(), wq2.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(ds, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+
+        int iters = 20; uint32_t blks = (M + 3u) / 4u;
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            ref_fp16_gemv_kernel<<<blks, 128u, 0, stream>>>(dx, dw, dy_ref, B_g, M, K);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float dense_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&dense_ms, ev0, ev1));
+        float dense_us = dense_ms * 1000.0f / iters;
+
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            xeno_cuda_q2_spear_gemv_f16(dx, nullptr, 1e-6f, dq2, ds, nullptr, dy_q2, B_g, M, K, stream);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float q2_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&q2_ms, ev0, ev1));
+        float q2_us = q2_ms * 1000.0f / iters;
+
+        size_t chk_n = (M < 4096u) ? M : 4096u;
+        std::vector<__half> h_yref(chk_n), h_yq2(chk_n);
+        std::vector<float> f_ref(chk_n), f_q2(chk_n);
+        MS_CHECK(cudaMemcpy(h_yref.data(), dy_ref, chk_n * 2, cudaMemcpyDeviceToHost));
+        MS_CHECK(cudaMemcpy(h_yq2.data(), dy_q2, chk_n * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < chk_n; ++i) {
+            f_ref[i] = __half2float(h_yref[i]);
+            f_q2[i] = __half2float(h_yq2[i]);
+        }
+        double cos = cosine_sim_f32(f_ref.data(), f_q2.data(), chk_n);
+        double dense_bytes = (double)M * K * 2.0;
+        double eff_bw = (dense_bytes / (q2_us * 1e-6)) / 1e9;
+        printf("      {\"M\": %u, \"K\": %u, \"B\": %u, \"weight_ratio\": %.6f, \"dense_us\": %.3f, "
+               "\"q2_us\": %.3f, \"speedup\": %.4f, \"eff_fp16_bw_gbs\": %.2f, \"cosine_sim\": %.6f}%s\n",
+               M, K, B_g, (double)(K / 4u + (K / 64u) * 2u) / (double)(K * 2u),
+               dense_us, q2_us, (q2_us > 0.0f) ? (dense_us / q2_us) : 0.0f, eff_bw, cos,
+               (ci < 1) ? "," : "");
+        cudaFree(dx); cudaFree(dw); cudaFree(dy_ref); cudaFree(dy_q2); cudaFree(dq2); cudaFree(ds);
+    }
+    printf("    ],\n");
+
+    /* 5b. Fused RMSNorm + Q4-SPEAR lm_head (151936x896, B=1) */
+    {
+        uint32_t M = 151936u, K = 896u, B_g = 1u;
+        std::vector<float> hx(K), hnw(K), hw((size_t)M * K);
+        for (auto &v : hx) v = ms_randn(0.5f);
+        for (auto &v : hnw) v = 1.0f + ms_randn(0.05f);
+        for (auto &v : hw) v = ms_randn(0.05f);
+        std::vector<__half> hx_h(K), hnw_h(K), hw_h(hw.size());
+        for (uint32_t i = 0; i < K; ++i) { hx_h[i] = __float2half(hx[i]); hnw_h[i] = __float2half(hnw[i]); }
+        for (size_t i = 0; i < hw.size(); ++i) hw_h[i] = __float2half(hw[i]);
+        std::vector<uint32_t> wq4; std::vector<__half> wsc;
+        quant_pack_matrix(hw, M, K, wq4, wsc);
+
+        __half *dx, *dnw, *dw, *dy_ref, *dy_q4, *ds; uint32_t *dq4;
+        MS_CHECK(cudaMalloc(&dx, K * 2));
+        MS_CHECK(cudaMalloc(&dnw, K * 2));
+        MS_CHECK(cudaMalloc(&dw, hw_h.size() * 2));
+        MS_CHECK(cudaMalloc(&dy_ref, (size_t)M * 2));
+        MS_CHECK(cudaMalloc(&dy_q4, (size_t)M * 2));
+        MS_CHECK(cudaMalloc(&dq4, wq4.size() * 4));
+        MS_CHECK(cudaMalloc(&ds, wsc.size() * 2));
+        MS_CHECK(cudaMemcpy(dx, hx_h.data(), K * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dnw, hnw_h.data(), K * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dw, hw_h.data(), hw_h.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dq4, wq4.data(), wq4.size() * 4, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(ds, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+
+        int iters = 20; uint32_t blks = (M + 3u) / 4u;
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            ref_fp16_gemv_kernel<<<blks, 128u, 0, stream>>>(dx, dw, dy_ref, B_g, M, K);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float dense_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&dense_ms, ev0, ev1));
+        float dense_us = dense_ms * 1000.0f / iters;
+
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            xeno_cuda_rmsnorm_q4_spear_gemv_f16(dx, dnw, 1e-6f, dq4, ds, nullptr, dy_q4, B_g, M, K, stream);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float q4_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&q4_ms, ev0, ev1));
+        float q4_us = q4_ms * 1000.0f / iters;
+
+        size_t chk_n = 4096u;
+        double ss = 0.0;
+        for (uint32_t i = 0; i < K; ++i) { double v = __half2float(hx_h[i]); ss += v * v; }
+        float inv_rms = 1.0f / sqrtf((float)(ss / K) + 1e-6f);
+        std::vector<float> xnorm(K), f_ref(chk_n, 0.0f), f_q4(chk_n, 0.0f);
+        for (uint32_t i = 0; i < K; ++i) xnorm[i] = __half2float(hx_h[i]) * inv_rms * __half2float(hnw_h[i]);
+        std::vector<__half> h_yq4(chk_n);
+        MS_CHECK(cudaMemcpy(h_yq4.data(), dy_q4, chk_n * 2, cudaMemcpyDeviceToHost));
+        for (size_t m = 0; m < chk_n; ++m) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k) acc += (double)xnorm[k] * __half2float(hw_h[m * K + k]);
+            f_ref[m] = (float)acc;
+            f_q4[m] = __half2float(h_yq4[m]);
+        }
+        double cos = cosine_sim_f32(f_ref.data(), f_q4.data(), chk_n);
+        double eff_bw = ((double)M * K * 2.0 / (q4_us * 1e-6)) / 1e9;
+        printf("    \"rmsnorm_q4_lmhead\": {\"M\": %u, \"K\": %u, \"B\": %u, \"dense_us\": %.3f, "
+               "\"fused_q4_us\": %.3f, \"speedup\": %.4f, \"eff_fp16_bw_gbs\": %.2f, \"cosine_sim\": %.6f},\n",
+               M, K, B_g, dense_us, q4_us, (q4_us > 0.0f) ? (dense_us / q4_us) : 0.0f, eff_bw, cos);
+        cudaFree(dx); cudaFree(dnw); cudaFree(dw); cudaFree(dy_ref); cudaFree(dy_q4); cudaFree(dq4); cudaFree(ds);
+    }
+
+    /* 5c. Fused RMSNorm + Q4-SPEAR QKV (1 launch vs 3 separate FP16 GEMVs) */
+    printf("    \"rmsnorm_q4_qkv\": [\n");
+    struct Qkvcfg { uint32_t Mq, Mk, Mv, K, B; };
+    Qkvcfg qkvcfgs[2] = {{896u, 128u, 128u, 896u, 1u}, {4096u, 1024u, 1024u, 4096u, 1u}};
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t Mq = qkvcfgs[ci].Mq, Mk = qkvcfgs[ci].Mk, Mv = qkvcfgs[ci].Mv, K = qkvcfgs[ci].K, B_g = qkvcfgs[ci].B;
+        uint32_t Mt = Mq + Mk + Mv;
+        std::vector<float> hx(K), hnw(K), hw((size_t)Mt * K);
+        for (auto &v : hx) v = ms_randn(0.5f);
+        for (auto &v : hnw) v = 1.0f + ms_randn(0.05f);
+        for (auto &v : hw) v = ms_randn(0.05f);
+        std::vector<__half> hx_h(K), hnw_h(K), hw_h(hw.size());
+        for (uint32_t i = 0; i < K; ++i) { hx_h[i] = __float2half(hx[i]); hnw_h[i] = __float2half(hnw[i]); }
+        for (size_t i = 0; i < hw.size(); ++i) hw_h[i] = __float2half(hw[i]);
+        std::vector<uint32_t> wq4; std::vector<__half> wsc;
+        quant_pack_matrix(hw, Mt, K, wq4, wsc);
+
+        __half *dx, *dnw, *dw, *dyq, *dyk, *dyv, *ds; uint32_t *dq4;
+        MS_CHECK(cudaMalloc(&dx, K * 2));
+        MS_CHECK(cudaMalloc(&dnw, K * 2));
+        MS_CHECK(cudaMalloc(&dw, hw_h.size() * 2));
+        MS_CHECK(cudaMalloc(&dyq, Mq * 2));
+        MS_CHECK(cudaMalloc(&dyk, Mk * 2));
+        MS_CHECK(cudaMalloc(&dyv, Mv * 2));
+        MS_CHECK(cudaMalloc(&dq4, wq4.size() * 4));
+        MS_CHECK(cudaMalloc(&ds, wsc.size() * 2));
+        MS_CHECK(cudaMemcpy(dx, hx_h.data(), K * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dnw, hnw_h.data(), K * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dw, hw_h.data(), hw_h.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dq4, wq4.data(), wq4.size() * 4, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(ds, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+
+        int iters = 30;
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it) {
+            ref_fp16_gemv_kernel<<<(Mq + 3u) / 4u, 128u, 0, stream>>>(dx, dw, dyq, B_g, Mq, K);
+            ref_fp16_gemv_kernel<<<(Mk + 3u) / 4u, 128u, 0, stream>>>(dx, dw + (size_t)Mq * K, dyk, B_g, Mk, K);
+            ref_fp16_gemv_kernel<<<(Mv + 3u) / 4u, 128u, 0, stream>>>(dx, dw + (size_t)(Mq + Mk) * K, dyv, B_g, Mv, K);
+        }
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float dense_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&dense_ms, ev0, ev1));
+        float dense_us = dense_ms * 1000.0f / iters;
+
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            xeno_cuda_rmsnorm_q4_spear_qkv_f16(dx, dnw, 1e-6f, dq4, ds, nullptr, dyq, dyk, dyv, B_g, Mq, Mk, Mv, K, stream);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float f_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&f_ms, ev0, ev1));
+        float f_us = f_ms * 1000.0f / iters;
+
+        double ss = 0.0;
+        for (uint32_t i = 0; i < K; ++i) { double v = __half2float(hx_h[i]); ss += v * v; }
+        float inv_rms = 1.0f / sqrtf((float)(ss / K) + 1e-6f);
+        std::vector<float> xnorm(K), f_ref(Mt), f_out(Mt);
+        for (uint32_t i = 0; i < K; ++i) xnorm[i] = __half2float(hx_h[i]) * inv_rms * __half2float(hnw_h[i]);
+        std::vector<__half> hq(Mq), hk(Mk), hv(Mv);
+        MS_CHECK(cudaMemcpy(hq.data(), dyq, Mq * 2, cudaMemcpyDeviceToHost));
+        MS_CHECK(cudaMemcpy(hk.data(), dyk, Mk * 2, cudaMemcpyDeviceToHost));
+        MS_CHECK(cudaMemcpy(hv.data(), dyv, Mv * 2, cudaMemcpyDeviceToHost));
+        for (uint32_t m = 0; m < Mt; ++m) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k) acc += (double)xnorm[k] * __half2float(hw_h[(size_t)m * K + k]);
+            f_ref[m] = (float)acc;
+            if (m < Mq) f_out[m] = __half2float(hq[m]);
+            else if (m < Mq + Mk) f_out[m] = __half2float(hk[m - Mq]);
+            else f_out[m] = __half2float(hv[m - Mq - Mk]);
+        }
+        double cos = cosine_sim_f32(f_ref.data(), f_out.data(), Mt);
+        printf("      {\"Mq\": %u, \"Mk\": %u, \"Mv\": %u, \"K\": %u, \"dense_3x_us\": %.3f, "
+               "\"fused_q4_us\": %.3f, \"speedup\": %.4f, \"cosine_sim\": %.6f}%s\n",
+               Mq, Mk, Mv, K, dense_us, f_us, (f_us > 0.0f) ? (dense_us / f_us) : 0.0f, cos,
+               (ci < 1) ? "," : "");
+        cudaFree(dx); cudaFree(dnw); cudaFree(dw); cudaFree(dyq); cudaFree(dyk); cudaFree(dyv); cudaFree(dq4); cudaFree(ds);
+    }
+    printf("    ],\n");
+
+    /* 5d. GQA Q4-SPEAR KV Cache (D in {64, 128}, 0.265625x) + O(1) sink/recent window */
+    printf("    \"gqa_q4_kv\": [\n");
+    struct Gqacfg { uint32_t Hq, Hkv, D, T, splits; };
+    Gqacfg gqacfgs[2] = {{14u, 2u, 64u, 4096u, 32u}, {32u, 8u, 128u, 4096u, 32u}};
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t Hq = gqacfgs[ci].Hq, Hkv = gqacfgs[ci].Hkv, D = gqacfgs[ci].D, T = gqacfgs[ci].T, splits = gqacfgs[ci].splits;
+        float scale = 1.0f / sqrtf((float)D);
+        std::vector<__half> h_q((size_t)Hq * D), h_k((size_t)Hkv * T * D), h_v((size_t)Hkv * T * D);
+        for (auto &x : h_q) x = __float2half(ms_randn(1.0f));
+        for (auto &x : h_k) x = __float2half(ms_randn(0.25f));
+        for (auto &x : h_v) x = __float2half(ms_randn(0.25f));
+
+        __half *dq, *dk, *dv, *dks, *dvs, *dout, *dout_w;
+        uint8_t *dkq, *dvq;
+        float *dpo, *dpm, *dpl;
+        MS_CHECK(cudaMalloc(&dq, h_q.size() * 2));
+        MS_CHECK(cudaMalloc(&dk, h_k.size() * 2));
+        MS_CHECK(cudaMalloc(&dv, h_v.size() * 2));
+        MS_CHECK(cudaMalloc(&dkq, (size_t)Hkv * T * (D >> 1)));
+        MS_CHECK(cudaMalloc(&dvq, (size_t)Hkv * T * (D >> 1)));
+        MS_CHECK(cudaMalloc(&dks, (size_t)Hkv * T * (D >> 6) * 2));
+        MS_CHECK(cudaMalloc(&dvs, (size_t)Hkv * T * (D >> 6) * 2));
+        MS_CHECK(cudaMalloc(&dpo, (size_t)Hq * splits * D * 4));
+        MS_CHECK(cudaMalloc(&dpm, (size_t)Hq * splits * 4));
+        MS_CHECK(cudaMalloc(&dpl, (size_t)Hq * splits * 4));
+        MS_CHECK(cudaMalloc(&dout, (size_t)Hq * D * 2));
+        MS_CHECK(cudaMalloc(&dout_w, (size_t)Hq * D * 2));
+        MS_CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dk, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+        MS_CHECK(cudaMemcpy(dv, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+
+        int rc_a = xeno_cuda_gqa_q4_spear_append(dk, dv, T, nullptr, 0u, 0, T, dkq, dks, dvq, dvs, 1u, Hkv, D, stream);
+        int iters = 20;
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            xeno_cuda_gqa_q4_spear_attend_splitk_f16(dq, dkq, dks, dvq, dvs, nullptr, 0u, 0u, 0u, nullptr, T, T, 1u, Hq, Hkv, D, splits, scale, dpo, dpm, dpl, dout, stream);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float full_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&full_ms, ev0, ev1));
+        float full_us = full_ms * 1000.0f / iters;
+
+        MS_CHECK(cudaEventRecord(ev0, stream));
+        for (int it = 0; it < iters; ++it)
+            xeno_cuda_gqa_q4_spear_attend_splitk_f16(dq, dkq, dks, dvq, dvs, nullptr, 0u, 64u, 512u, nullptr, T, T, 1u, Hq, Hkv, D, splits, scale, dpo, dpm, dpl, dout_w, stream);
+        MS_CHECK(cudaEventRecord(ev1, stream)); MS_CHECK(cudaEventSynchronize(ev1));
+        float win_ms = 0.0f; MS_CHECK(cudaEventElapsedTime(&win_ms, ev0, ev1));
+        float win_us = win_ms * 1000.0f / iters;
+
+        std::vector<__half> h_out0(D);
+        MS_CHECK(cudaMemcpy(h_out0.data(), dout, D * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> sc_all(T), f_ref0(D, 0.0f), f_out0(D);
+        float mx = -1e30f;
+        for (uint32_t t = 0; t < T; ++t) {
+            double d = 0.0;
+            for (uint32_t k = 0; k < D; ++k) d += (double)__half2float(h_q[k]) * __half2float(h_k[(size_t)t * D + k]);
+            sc_all[t] = (float)(d * scale);
+            if (sc_all[t] > mx) mx = sc_all[t];
+        }
+        double den = 0.0;
+        for (uint32_t t = 0; t < T; ++t) { float w = expf(sc_all[t] - mx); sc_all[t] = w; den += w; }
+        for (uint32_t t = 0; t < T; ++t) {
+            float w = (float)(sc_all[t] / den);
+            for (uint32_t k = 0; k < D; ++k) f_ref0[k] += w * __half2float(h_v[(size_t)t * D + k]);
+        }
+        for (uint32_t k = 0; k < D; ++k) f_out0[k] = __half2float(h_out0[k]);
+        double cos = cosine_sim_f32(f_ref0.data(), f_out0.data(), D);
+        double kv_ratio = (double)((D >> 1) + (D >> 6) * 2u) / (double)(D * 2u);
+        printf("      {\"Hq\": %u, \"Hkv\": %u, \"D\": %u, \"T\": %u, \"append_rc\": %d, \"kv_ratio\": %.6f, "
+               "\"q4_full_us\": %.3f, \"q4_win576_us\": %.3f, \"win_speedup\": %.4f, \"cosine_sim_h0\": %.6f}%s\n",
+               Hq, Hkv, D, T, rc_a, kv_ratio, full_us, win_us, (win_us > 0.0f) ? (full_us / win_us) : 0.0f, cos,
+               (ci < 1) ? "," : "");
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs);
+        cudaFree(dpo); cudaFree(dpm); cudaFree(dpl); cudaFree(dout); cudaFree(dout_w);
+    }
+    printf("    ]\n  }\n}\n");
+
     cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaStreamDestroy(stream);
     return 0;
 }
