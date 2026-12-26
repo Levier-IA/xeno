@@ -21,7 +21,7 @@ Date : `2026-12-26` · Licence : `MIT` · Repos : `bahira/xeno` (`main >= e275fc
   - `Single-RMSNorm + Q4 lm_head (b1_q4_us)` : **`304.669 us`** (**`4.650×`**, **`893.66 GB/s`** eff. FP16, `cos=0.995696`)
   - `Q2-SPEAR GEMV 4K×4K / 152K×896` : `24.301 / 197.584 us` (**`7.888× / 6.819×`**, **`1,380.80 / 1,377.99 GB/s`**)
   - `CSA2 448+64 Q4-SPEAR (368 B/tok)` : **`-37.0%`** KV UMA (`0.63014×` vs `584 B/tok`), **`+6.1%–7.2%`** (`1.072×` sparse `Hq=128, T=16K`), `cos=0.9949–0.9969`
-  - `Q2-H8-HADAMARD` (`core/cuda/xeno_e8_cuda.cu`) : **`q2_h8_cuda_sm121: unverified_no_gpu`** (à certifier en Phase 1)
+  - `Q2-H8-HADAMARD` (`core/cuda/xeno_e8_cuda.cu`) : **`q2_h8_cuda_sm121: unverified_no_gpu`** — diagnostic Phase 1 archivé ([`docs/data/gb10_e8_cuda_receipt_2026_12_26.json`](data/gb10_e8_cuda_receipt_2026_12_26.json), `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f` : hors-L2 GO, `SwiGLU 4864×896` L2-warm `0.753×` `NO-GO` → Phase 3 utilise `Q4-SPEAR` certifié)
 
 ### Dimensions `DeepSeek-V4.1-Flash` vérifiées (`bahira/TensorFold/zig/src/families/deepseek_v41/config.zig`)
 - `vocab = 129280` (`64640` par Spark à `TP=2`)
@@ -96,6 +96,8 @@ Seuils :
    ```
 
 *(Si un gate échoue, laisser `q2_h8_cuda_sm121: unverified_no_gpu`, consigner le JSON brut dans la réponse, et n'utiliser que `Q4-SPEAR` déjà certifié en Phase 3.)*
+
+> **Résultat Phase 1 GB10 (`2026-12-26`, `docs/data/gb10_e8_cuda_receipt_2026_12_26.json`, `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f`)** : hors-L2 **GO** (`4K×4K` **`30.67 us` / `3.30×–3.58×` / `1,094 GB/s`**, `lm_head 152K×896` **`270.61 us` / `1,006.1 GB/s`**, `EQ` outlier **`cos=0.9703`**, `rel_err = 0.00037–0.00040 <= 1` ULP FP16), **`SwiGLU 4864×896` L2-warm `NO-GO`** (`22.45` vs `16.90 us`, **`0.753×`** vs `24 MiB` L2) → `q2_h8_cuda_sm121: unverified_no_gpu` conservé, Phase 3 reste sur **`Q4-SPEAR`** certifié.
 
 ---
 
