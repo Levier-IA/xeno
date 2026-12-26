@@ -1,0 +1,49 @@
+/*
+ * core/xeno_deltanet_dll.c — Shared-library wrapper for core/xeno_deltanet.h
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "xeno_deltanet.h"
+
+#ifdef _WIN32
+#define XENO_DN_API __declspec(dllexport)
+#else
+#define XENO_DN_API __attribute__((visibility("default")))
+#endif
+
+XENO_DN_API int xeno_deltanet_rmsnorm_1pw_f32_api(
+    const float *x,
+    const float *weight,
+    uint32_t     rows,
+    uint32_t     d,
+    float        eps,
+    float       *out
+) {
+    return xeno_deltanet_rmsnorm_1pw_f32(x, weight, rows, d, eps, out);
+}
+
+XENO_DN_API int xeno_deltanet_decode_step_f32_api(
+    const float *mixed_qkv,
+    float       *conv_state,
+    const float *conv_w,
+    const float *a_in,
+    const float *b_in,
+    const float *A_log,
+    const float *dt_bias,
+    const float *z_in,
+    const float *norm_w,
+    float        norm_eps,
+    float       *rec_state,
+    float       *out,
+    uint32_t     Hk,
+    uint32_t     Hv,
+    uint32_t     Dk,
+    uint32_t     Dv,
+    uint32_t     L_conv
+) {
+    return xeno_deltanet_decode_step_f32(
+        mixed_qkv, conv_state, conv_w, a_in, b_in, A_log, dt_bias,
+        z_in, norm_w, norm_eps, rec_state, out, Hk, Hv, Dk, Dv, L_conv
+    );
+}

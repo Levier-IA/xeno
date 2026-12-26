@@ -323,6 +323,20 @@ if(NOT MSVC)
 endif()
 add_test(NAME lastkv_verification COMMAND test_lastkv)
 
+# Fused C99 AVX2+OpenMP GatedDeltaNet single-token decode & Qwen3.5 RMSNorm(1+w)
+add_executable(test_deltanet
+    tests/test_deltanet.c
+)
+target_include_directories(test_deltanet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_deltanet PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_deltanet PRIVATE -ffp-contract=off)
+endif()
+if(XENO_HAS_OPENMP)
+    target_link_libraries(test_deltanet PRIVATE OpenMP::OpenMP_C)
+endif()
+add_test(NAME deltanet_verification COMMAND test_deltanet)
+
 # Header-only FITQ 2.0 (fq0p5..fq6) C99/AVX2 decoder, A8, GEMV & CPU encoder test (core/xeno_fitq2.h)
 add_executable(test_fitq2
     tests/test_fitq2.c

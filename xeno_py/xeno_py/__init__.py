@@ -62,6 +62,11 @@ from .lastkv import (
     LastKVAttention,
     LastKVStack,
 )
+from .deltanet import (
+    deltanet_decode_step,
+    rmsnorm_1pw,
+    patch_qwen35_deltanet,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -140,6 +145,9 @@ __all__ = [
     "LastKVCache",
     "LastKVAttention",
     "LastKVStack",
+    "deltanet_decode_step",
+    "rmsnorm_1pw",
+    "patch_qwen35_deltanet",
     "lib",
     "native",
     "XenoInfLinear",

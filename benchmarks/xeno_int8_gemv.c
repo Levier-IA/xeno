@@ -1,8 +1,11 @@
 // Exported int8 GEMV for the Python A/B: the same kernel measured in gemv_bench
 // (_mm256_maddubs_epi16 + madd, per-row weight scales, 7-bit x -> no saturation).
-// Build: gcc -O3 -mavx2 -shared xeno_int8_gemv.c -o xeno_int8_gemv.dll
+// Build: gcc -O3 -mavx2 -fopenmp -shared xeno_int8_gemv.c -o xeno_int8_gemv.dll
 #include <stdint.h>
 #include <immintrin.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 static inline int32_t hsum256_i32(__m256i v) {
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
@@ -44,9 +47,12 @@ void xeno_int8_linear(const uint8_t *wq, const float *wsc, const int8_t *xq,
 // Register-blocked over 4 output rows: one x load feeds four maddubs chains.
 static void gemv_blocked4(const uint8_t *wq, const float *wsc, const int8_t *xq,
                           float xsc, int32_t xsum, int rows, int cols, float *y) {
-    DOT_U8S8_INIT();
-    int r = 0;
-    for (; r + 4 <= rows; r += 4) {
+    const int r_vec = (rows / 4) * 4;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(r_vec >= 256)
+#endif
+    for (int r = 0; r < r_vec; r += 4) {
+        DOT_U8S8_INIT();
         const uint8_t *b0 = wq + (size_t)r * cols;
         const uint8_t *b1 = b0 + cols, *b2 = b1 + cols, *b3 = b2 + cols;
         __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
@@ -64,7 +70,7 @@ static void gemv_blocked4(const uint8_t *wq, const float *wsc, const int8_t *xq,
         y[r+2] = (float)((double)c2 * wsc[r+2] * xsc);
         y[r+3] = (float)((double)c3 * wsc[r+3] * xsc);
     }
-    if (r < rows) xeno_int8_linear(wq + (size_t)r * cols, wsc + r, xq, xsc, xsum, rows - r, cols, y + r);
+    if (r_vec < rows) xeno_int8_linear(wq + (size_t)r_vec * cols, wsc + r_vec, xq, xsc, xsum, rows - r_vec, cols, y + r_vec);
 }
 
 static void quant7(const float *xr, int K, int8_t *xq, float *xsc, int32_t *xsum) {
@@ -74,7 +80,8 @@ static void quant7(const float *xr, int K, int8_t *xq, float *xsc, int32_t *xsum
     int32_t sm = 0;
     for (int c = 0; c < K; c++) {
         int q = (int)(xr[c] / sc + (xr[c] < 0 ? -0.5f : 0.5f));
-        if (q > 63) q = 63; if (q < -64) q = -64;
+        if (q > 63) q = 63;
+        else if (q < -64) q = -64;
         xq[c] = (int8_t)q; sm += q;
     }
     *xsc = sc; *xsum = sm;
@@ -96,9 +103,12 @@ void xeno_int8_linear_m(const uint8_t *wq, const float *wsc, const float *x,
 // 8-row register blocking: one x load feeds eight maddubs chains.
 static void gemv_blocked8(const uint8_t *wq, const float *wsc, const int8_t *xq,
                           float xsc, int32_t xsum, int rows, int cols, float *y) {
-    DOT_U8S8_INIT();
-    int r = 0;
-    for (; r + 8 <= rows; r += 8) {
+    const int r_vec = (rows / 8) * 8;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(r_vec >= 256)
+#endif
+    for (int r = 0; r < r_vec; r += 8) {
+        DOT_U8S8_INIT();
         const uint8_t *b = wq + (size_t)r * cols;
         __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
         for (int c = 0; c + 32 <= cols; c += 32) {
@@ -111,7 +121,7 @@ static void gemv_blocked8(const uint8_t *wq, const float *wsc, const int8_t *xq,
         STORE(0); STORE(1); STORE(2); STORE(3); STORE(4); STORE(5); STORE(6); STORE(7);
         #undef STORE
     }
-    if (r < rows) xeno_int8_linear(wq + (size_t)r * cols, wsc + r, xq, xsc, xsum, rows - r, cols, y + r);
+    if (r_vec < rows) xeno_int8_linear(wq + (size_t)r_vec * cols, wsc + r_vec, xq, xsc, xsum, rows - r_vec, cols, y + r_vec);
 }
 
 void xeno_int8_linear_m8row(const uint8_t *wq, const float *wsc, const float *x,
@@ -149,10 +159,13 @@ static void gemv_sign1(const uint8_t *wq, const float *wsc, const int8_t *xq,
 // Same sign trick, register-blocked over 4 output rows: the x load is shared.
 static void gemv_sign4(const uint8_t *wq, const float *wsc, const int8_t *xq,
                        float xsc, int rows, int cols, float *y) {
-    DOT_U8S8_INIT();
-    const __m256i flip = _mm256_set1_epi8((char)0x80);
-    int r = 0;
-    for (; r + 4 <= rows; r += 4) {
+    const int r_vec = (rows / 4) * 4;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(r_vec >= 256)
+#endif
+    for (int r = 0; r < r_vec; r += 4) {
+        DOT_U8S8_INIT();
+        const __m256i flip = _mm256_set1_epi8((char)0x80);
         const uint8_t *b0 = wq + (size_t)r * cols;
         const uint8_t *b1 = b0 + cols, *b2 = b1 + cols, *b3 = b2 + cols;
         __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
@@ -172,7 +185,7 @@ static void gemv_sign4(const uint8_t *wq, const float *wsc, const int8_t *xq,
         y[r+2] = (float)((double)hsum256_i32(a2) * wsc[r+2] * xsc);
         y[r+3] = (float)((double)hsum256_i32(a3) * wsc[r+3] * xsc);
     }
-    if (r < rows) gemv_sign1(wq + (size_t)r * cols, wsc + r, xq, xsc, rows - r, cols, y + r);
+    if (r_vec < rows) gemv_sign1(wq + (size_t)r_vec * cols, wsc + r_vec, xq, xsc, rows - r_vec, cols, y + r_vec);
 }
 
 void xeno_int8_linear_m8(const uint8_t *wq, const float *wsc, const float *x,
@@ -185,7 +198,8 @@ void xeno_int8_linear_m8(const uint8_t *wq, const float *wsc, const float *x,
         float sc = mx / 127.0f; if (sc == 0) sc = 1;
         for (int c = 0; c < K; c++) {
             int q = (int)(xr[c] / sc + (xr[c] < 0 ? -0.5f : 0.5f));
-            if (q > 127) q = 127; if (q < -127) q = -127;
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
             xq[c] = (int8_t)q;
         }
         gemv_sign4(wq, wsc, xq, sc, rows, K, y + (size_t)m * rows);
@@ -196,10 +210,13 @@ void xeno_int8_linear_m8(const uint8_t *wq, const float *wsc, const float *x,
 // --- 8-bit x, 8-row register blocking ---
 static void gemv_sign8(const uint8_t *wq, const float *wsc, const int8_t *xq,
                        float xsc, int rows, int cols, float *y) {
-    DOT_U8S8_INIT();
-    const __m256i flip = _mm256_set1_epi8((char)0x80);
-    int r = 0;
-    for (; r + 8 <= rows; r += 8) {
+    const int r_vec = (rows / 8) * 8;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(r_vec >= 256)
+#endif
+    for (int r = 0; r < r_vec; r += 8) {
+        DOT_U8S8_INIT();
+        const __m256i flip = _mm256_set1_epi8((char)0x80);
         const uint8_t *b = wq + (size_t)r * cols;
         __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
         for (int c = 0; c + 32 <= cols; c += 32) {
@@ -215,7 +232,7 @@ static void gemv_sign8(const uint8_t *wq, const float *wsc, const int8_t *xq,
         SSTORE(0); SSTORE(1); SSTORE(2); SSTORE(3); SSTORE(4); SSTORE(5); SSTORE(6); SSTORE(7);
         #undef SSTORE
     }
-    if (r < rows) gemv_sign1(wq + (size_t)r * cols, wsc + r, xq, xsc, rows - r, cols, y + r);
+    if (r_vec < rows) gemv_sign1(wq + (size_t)r_vec * cols, wsc + r_vec, xq, xsc, rows - r_vec, cols, y + r_vec);
 }
 
 void xeno_int8_linear_m8b(const uint8_t *wq, const float *wsc, const float *x,
@@ -228,7 +245,8 @@ void xeno_int8_linear_m8b(const uint8_t *wq, const float *wsc, const float *x,
         float sc = mx / 127.0f; if (sc == 0) sc = 1;
         for (int c = 0; c < K; c++) {
             int q = (int)(xr[c] / sc + (xr[c] < 0 ? -0.5f : 0.5f));
-            if (q > 127) q = 127; if (q < -127) q = -127;
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
             xq[c] = (int8_t)q;
         }
         gemv_sign8(wq, wsc, xq, sc, rows, K, y + (size_t)m * rows);
@@ -245,8 +263,7 @@ void xeno_int8_linear_m8b(const uint8_t *wq, const float *wsc, const float *x,
 void xeno_int8_linear_m8r(const uint8_t *wq, const float *wsc, const uint8_t *wqr, const float *wrsc,
                          const float *x, int M, int K, int rows, float *y) {
     int8_t *xq = (int8_t *)_mm_malloc((size_t)K, 32);
-    DOT_U8S8_INIT();
-    const __m256i flip = _mm256_set1_epi8((char)0x80);
+    const int r_vec = (rows / 4) * 4;
     for (int m = 0; m < M; m++) {
         const float *xr = x + (size_t)m * K;
         float mx = 0;
@@ -254,12 +271,17 @@ void xeno_int8_linear_m8r(const uint8_t *wq, const float *wsc, const uint8_t *wq
         float xsc = mx / 127.0f; if (xsc == 0) xsc = 1;
         for (int c = 0; c < K; c++) {
             int q = (int)(xr[c] / xsc + (xr[c] < 0 ? -0.5f : 0.5f));
-            if (q > 127) q = 127; if (q < -127) q = -127;
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
             xq[c] = (int8_t)q;
         }
         float *ym = y + (size_t)m * rows;
-        int r = 0;
-        for (; r + 4 <= rows; r += 4) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(r_vec >= 256)
+#endif
+        for (int r = 0; r < r_vec; r += 4) {
+            DOT_U8S8_INIT();
+            const __m256i flip = _mm256_set1_epi8((char)0x80);
             const uint8_t *b0 = wq + (size_t)r * K, *b1 = b0 + K, *b2 = b1 + K, *b3 = b2 + K;
             const uint8_t *e0 = wqr + (size_t)r * K, *e1 = e0 + K, *e2 = e1 + K, *e3 = e2 + K;
             __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
@@ -273,14 +295,18 @@ void xeno_int8_linear_m8r(const uint8_t *wq, const float *wsc, const uint8_t *wq
             OUT(0); OUT(1); OUT(2); OUT(3);
             #undef OUT
         }
-        for (; r < rows; r++) {
-            const uint8_t *bb = wq + (size_t)r * K, *ee = wqr + (size_t)r * K;
-            __m256i a = _mm256_setzero_si256(), d = a;
-            for (int c = 0; c + 32 <= K; c += 32) {
-                __m256i xs = _mm256_loadu_si256((const __m256i *)(xq + c));
-                SIGN_ROW(wq, bb, a); SIGN_ROW(wqr, ee, d);
+        if (r_vec < rows) {
+            DOT_U8S8_INIT();
+            const __m256i flip = _mm256_set1_epi8((char)0x80);
+            for (int r = r_vec; r < rows; r++) {
+                const uint8_t *bb = wq + (size_t)r * K, *ee = wqr + (size_t)r * K;
+                __m256i a = _mm256_setzero_si256(), d = a;
+                for (int c = 0; c + 32 <= K; c += 32) {
+                    __m256i xs = _mm256_loadu_si256((const __m256i *)(xq + c));
+                    SIGN_ROW(wq, bb, a); SIGN_ROW(wqr, ee, d);
+                }
+                ym[r] = (float)(((double)hsum256_i32(a) * wsc[r] + (double)hsum256_i32(d) * wrsc[r]) * xsc);
             }
-            ym[r] = (float)(((double)hsum256_i32(a) * wsc[r] + (double)hsum256_i32(d) * wrsc[r]) * xsc);
         }
     }
     _mm_free(xq);
