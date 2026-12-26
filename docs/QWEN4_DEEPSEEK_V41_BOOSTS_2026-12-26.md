@@ -2,7 +2,7 @@
 
 Date : `2026-12-26` · Licence : `MIT` · Base runtime : **`TensorFold v1.4.10`** (`32e087d24c`, Zig `0.17.0`, fatbins embarqués `sm_80`/`sm_86`/`sm_110`/`sm_120`/`sm_121`, fork `bahira/TensorFold` synchronisé sur `f9c6254e`) · Cibles : **Tesla T4 (`sm_75`)** & **DGX Spark GB10 (`sm_121`)**
 
-> **Statut d'honnêteté :** Les noyaux CUDA XENO v1/v2, Full-Stack v4 (`xeno_cuda_attend_gqa_splitk_vec_f16` + auto-gate `Vocab-Horizon`), [`core/cuda/xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu) et [`core/cuda/xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu) sont tous **`verified_t4_sm75`** (**`18/18` PASS**, [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json), `git_sha: 88ae98c`, `sha256: 2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432`). Les mesures historiques `Levier-IA/Qwen4-35B-XENO-DGX-Spark` (`448.75 tok/s @ x8`, `40.3 s` boot, `75.45 GB`) ont été capturées sur `TensorFold 1.3.8`. **`GB10 sm_121`** reste explicitement **`unverified_no_gpu`** jusqu'à réception d'un receipt matériel DGX Spark.
+> **Statut d'honnêteté :** Les noyaux CUDA XENO v1/v2, Full-Stack v4 (`xeno_cuda_attend_gqa_splitk_vec_f16` + auto-gate `Vocab-Horizon`), [`core/cuda/xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu), [`core/cuda/xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu) et [`core/cuda/xeno_maxspeed_cuda.cu`](../core/cuda/xeno_maxspeed_cuda.cu) (MAX-SPEED) sont **`verified_t4_sm75`** ([`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json)) **et tous leurs noyaux standalone C++/CUDA (incl. ULTRA-SPEED `f7487a6` et [`core/cuda/xeno_dsv41_csa2_kv_cuda.cu`](../core/cuda/xeno_dsv41_csa2_kv_cuda.cu)) sont désormais `verified_gb10_sm121`** (`20/20` invariants PASS, `eval_gb10_receipt.py` **`GO=24 NO-GO=9 FAIL=0`**, [`docs/data/gb10_breakthrough_receipt_2026_12_26.json`](data/gb10_breakthrough_receipt_2026_12_26.json), `sha256: dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f`). `ultra_speed_t4_sm75` et les benchmarks PyTorch E2E restent `unverified_no_gpu` (GB10 co-résident mesuré avec `zero_copy = 0`, `< 64 MiB` staging).
 
 ---
 
@@ -40,11 +40,11 @@ Depuis `v1.4.10` (`ashhart/TensorFold`, 152 PRs depuis `v1.4.9`, migration Zig `
 | :--- | :--- | :--- | :--- |
 | **`XNT1 mode 3 v7e4` (poids sans perte)** | **Déjà en prod** (receipt historique `1.3.8` : `75.45 GB`, `-33.6%`, `40.3 s` boot, `448.75 tok/s @ x8`, `512K` ctx, `47.4 GiB` KV pool) | **Déjà en prod** (`One-Spark` `75.17 tok/s @ C=4`, `2× Sparks TP=2` `97.55 tok/s @ C=4`) | En prod (repos `Levier-IA/*`) |
 | **`XNF8` Engram + `O_TMPFILE`** | N/A (pas d'Engram) | **Déjà en prod** (`-36.81 GB` / `11.87×` MT NEON, `-97.5%` Shmem) | En prod (repos `Levier-IA/*`) |
-| **`GatedDeltaNet` `verify_chunk` CUDA** | **Natif dans `v1.4.10`** (`qwen4_gdn.cu` + `qwen4_gdn_m1.cuh`) ; réf XENO standalone **`2.337×–3.667×`** sur T4 (`K=4..16`, `320.4–560.6 GB/s`, `err <= 3.13e-07`) | N/A (pas de couches DeltaNet) | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` ([`xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu)) |
-| **`DeltaNetStateVault` XOR-delta GPU** | **Fort ROI** (diffs bit-exact auto-inverses `0` diffs T4 pour `.tfsnap` / COW / rollback spéculatif `MTP + DFlash2`) | N/A | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` |
-| **Absorbed MLA `c_KV` `SplitZip-12b` + `G_TILE=8` Split-K** | N/A (GQA standard) | **Très fort ROI** (`memcmp == 0`, `0.75041×` `c_KV` / `0.77814×` combiné, `max_abs_err = 0.0`, **`0.9995×–1.0153×`** vs dense BF16 `G_TILE=8`) | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` ([`xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu)) |
-| **Boîtes englobantes combinées `576-d` (`PAGE=16`)** | — (sur GQA via `xeno_zipkv_cuda_bridge.cu`, `0` violations T4) | **Fort ROI long contexte (`128K–1M`)** (`0` violations T4 ; `0.0%` élagué sur données isotropes) | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` |
-| **GQA `SplitZip-12b` + `attend_auto()` (`per-Hq` vec / `shared-Hkv` vec)** | **Fort ROI** sur les couches GQA (`64K–512K`, `−25%` VRAM KV lossless fusionné GPU, **`3.01×–3.41×` `B=1` & `2.75×` `B=8` E2E T4 Graph v4**) | Remplacé par MLA `c_KV` ci-dessus | **`verified_t4_sm75`** / `sm_121`: `unverified_no_gpu` |
+| **`GatedDeltaNet` `verify_chunk` CUDA** | **Natif dans `v1.4.10`** (`qwen4_gdn.cu` + `qwen4_gdn_m1.cuh`) ; réf XENO standalone **`2.337×–3.667×`** T4 / **`2.546×–4.021×`** GB10 (`744.1–1,173.6 GB/s`, `err <= 3.58e-07`) | N/A (pas de couches DeltaNet) | **`verified_t4_sm75`** & **`verified_gb10_sm121`** ([`xeno_deltanet_cuda.cu`](../core/cuda/xeno_deltanet_cuda.cu)) |
+| **`DeltaNetStateVault` XOR-delta GPU** | **Fort ROI** (diffs bit-exact auto-inverses `0` diffs T4 & GB10 pour `.tfsnap` / COW / rollback spéculatif `MTP + DFlash2`) | N/A | **`verified_t4_sm75`** & **`verified_gb10_sm121`** |
+| **Absorbed MLA `c_KV` `SplitZip-12b` + `G_TILE=8` Split-K** | N/A (GQA standard) | **DeepSeek-V3 `512+64`** (`memcmp == 0`, `0.75041×` / `0.77814×`, `err = 0.0`, GB10 `0.979×–1.026×`) — *voir §6 pour CSA2 `448+64`* | **`verified_t4_sm75`** & **`verified_gb10_sm121`** ([`xeno_mla_zipkv_cuda.cu`](../core/cuda/xeno_mla_zipkv_cuda.cu)) |
+| **Boîtes englobantes combinées `576-d` (`PAGE=16`)** | — (sur GQA via `xeno_zipkv_cuda_bridge.cu`, `0` violations T4) | **Fort ROI long contexte (`128K–1M`)** (`0` violations T4 & GB10 ; `0.0%` élagué sur données isotropes) | **`verified_t4_sm75`** & **`verified_gb10_sm121`** |
+| **GQA `SplitZip-12b` + `attend_auto()` (`per-Hq` vec / `shared-Hkv` vec)** | **Fort ROI** sur les couches GQA (`64K–512K`, `−25%` VRAM KV lossless fusionné GPU, **`3.01×–3.41×` `B=1` & `2.75×` `B=8` E2E T4 Graph v4**) | Remplacé par MLA/CSA2 ci-dessus | **`verified_t4_sm75`** / standalone `sm_121`: **`verified_gb10_sm121`** |
 | **`CUDAGraph` (`stream_ptr` + `d_cur_seq`)** | **Natif `v1.4.10`** (`M=1` 0-ULP) + noyaux XENO stream-explicites | **Oui** (`append_ckv` + incrément `d_cur_seq` dans un noyau 1-thread race-free + `attend_splitk`) | Vérifié T4 |
 | **`DFlash2` / `MTP` exact tree** | **Natif `v1.4.10`** (`qwen4_dflash2.cu`) + réf C99 XENO | **Fort ROI** (`C=1` combiné avec `mtp-native` déjà présent dans le shard) | C99 CPU vérifié ([`core/xeno_dflash_tree.h`](../core/xeno_dflash_tree.h)) ; port CUDA DS4.1 à planifier |
 | **`DS41 Jewels` (`MoE-TETRIS`, `Dinkelbach Dynamic-K`, `Higham`)** | Partiel (`Dinkelbach Dynamic-K` sur MoE/spec) | **Fort ROI** (union d'affinité MoE 384-bit + Dynamic-K causal + pruning sub-page certifié) | C99 CPU vérifié ([`core/xeno_ds41_jewels.h`](../core/xeno_ds41_jewels.h)) ; port CUDA à planifier |
@@ -102,7 +102,7 @@ make -C core/cuda ARCH=sm_75 \
 2. **Capture `CUDAGraph`** : transmettre `stream_ptr` explicite et `d_cur_seq` (device `int32[1]`).
 3. **Qwen4-35B-A3B** : conserver `qwen4_gdn.cu` + `qwen4_gdn_m1.cuh` natifs de `v1.4.10` ; évaluer `xeno_cuda_deltanet_state_xor_u32` pour diffs `.tfsnap` / COW et `SplitZip-12b` fusionné sur les couches GQA (`64K–512K`).
 4. **DeepSeek-V4.1-Flash** : calibrer le codebook top-15 exposants par couche pour le mode BF16 **strictement sans perte** (`xeno_mla_zipkv_cuda.cu`), activer `d_box_lo/hi` à partir de `T >= 16K`, et garder `holder_cutoff = 0.0` par défaut sur court contexte.
-5. **Validation GB10 obligatoire** : archiver un receipt JSON `sm_121` dans `docs/data/` avant de retirer le tag `unverified_no_gpu` pour GB10.
+5. **Validation GB10 effectuée** : receipt JSON `sm_121` archivé dans [`docs/data/gb10_breakthrough_receipt_2026_12_26.json`](data/gb10_breakthrough_receipt_2026_12_26.json) (`eval_gb10_receipt.py` : **`GO=24 NO-GO=9 FAIL=0`**).
 
 ---
 
@@ -141,9 +141,12 @@ Archive : [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthr
 | Composant | T4 (`sm_75`) | DGX Spark GB10 (`sm_121`) |
 | :--- | :--- | :--- |
 | `bahira/TensorFold` | Sync `v1.4.10` (`f9c6254e`) | Prêt à compiler (`Zig 0.17.0`) |
-| `xeno_zipkv_cuda.cu` + bridge v4 | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
-| `xeno_deltanet_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
-| `xeno_mla_zipkv_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`unverified_no_gpu`** |
+| `xeno_zipkv_cuda.cu` + bridge v4 | **`verified_t4_sm75`** (`88ae98c`) | **`verified_gb10_sm121`** (standalone ; E2E PyTorch T4 only) |
+| `xeno_deltanet_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`verified_gb10_sm121`** |
+| `xeno_mla_zipkv_cuda.cu` | **`verified_t4_sm75`** (`88ae98c`) | **`verified_gb10_sm121`** |
+| `xeno_maxspeed_cuda.cu` (MAX-SPEED) | **`verified_t4_sm75`** (`367c188`) | **`verified_gb10_sm121`** (standalone ; E2E PyTorch T4 only) |
+| `xeno_maxspeed_cuda.cu` (ULTRA-SPEED) | **`unverified_no_gpu`** | **`verified_gb10_sm121`** (standalone ; E2E PyTorch non mesuré) |
+| `xeno_dsv41_csa2_kv_cuda.cu` | CPU réf vérifié (`pytest`) | **`verified_gb10_sm121`** |
 | `tests/test_mla_zipkv_ref.py` | **CPU vérifié (`pytest`)** | N/A |
 
 ---
@@ -157,9 +160,9 @@ Séparation stricte : les chemins sans perte (`SplitZip-12b`, `xeno_deltanet_cud
 - **`xeno_spear_kv_tier_score(attn, recency)`** : `attn * exp(sqrt(|recency|))` pour placement **HBM ↔ RAM ↔ SSD** sans perte (lossy uniquement si éviction top-M opt-in).
 - **`xeno_cuda_learned_cdf_lookup_u32`** : lookup CDF exact borné (`0` mismatch garanti vs binary search) pour tables triées DRAM/GPU (`d_esc_pos`, `.xnt`).
 
-### B. Noyaux GPU **opt-in bounded-lossy** (**`verified_t4_sm75`**, Receipt `(7)` `367c188`, `22/22` PASS · `gb10_sm121`: `unverified_no_gpu`)
+### B. Noyaux GPU **opt-in bounded-lossy** (**`verified_t4_sm75`** Receipt `(7)` `367c188` & standalone **`verified_gb10_sm121`**)
 - **`xeno_cuda_q4_spear_gemv_f16`** & **`xeno_cuda_q4_spear_swiglu_gemv_f16`** : poids cubiques non linéaires SuperSpear **sans LUT** (`4.25 bits/w`, `G=64`, `c1=c3=0.5`, `3.76×` moins de BP vs FP16), `SwiGLU` fusionné en 1 kernel.
-- **`xeno_cuda_mla_q4_spear_append` / `attend_splitk_f32`** : `c_KV` DeepSeek-V4.1 compressé à **`272 B/tok`** (`0.2656×` vs `1,024 B` BF16 ; combiné `c_KV+k_pe` **`400 B/tok` = `0.3472×`**), `G_TILE=8` partagé + support `d_active_tokens` pour éviction opt-in SPEAR.
+- **`xeno_cuda_mla_q4_spear_append` / `attend_splitk_f32`** : `c_KV` DeepSeek-V3 compressé à **`272 B/tok`** (`0.2656×` vs `1,024 B` BF16 ; combiné `c_KV+k_pe` **`400 B/tok` = `0.3472×`**), `G_TILE=8` partagé + support `d_active_tokens` pour éviction opt-in SPEAR. *(Pour DeepSeek-V4.1-Flash CSA2 `448+64`, voir §6.)*
 - **`xeno_cuda_deltanet_verify_chunk_bf16state`** : état récurrent `S_h` stocké en `BF16` (`2.0 → 1.0 MiB/couche`, `2×` moins de trafic HBM), calcul interne en registres `FP32`.
 - **Règle de dispatch batch mesurée** : activer **W4A16** pour **`B ∈ {1, 2}`** (`152.14 tok/s`, **`4.225×`** vs SDPA) et basculer sur **v4 lossless cuBLAS** pour **`B >= 4`** (`785.07 tok/s`, **`2.745×`** vs `495.29 tok/s` W4A16 à `B=8`).
 
@@ -181,26 +184,74 @@ Séparation stricte : les chemins sans perte (`SplitZip-12b`, `xeno_deltanet_cud
 | `B=1, P=4096, +63` | `29.31` | **`120.36`** (**`4.107×`**) | `0.976275` | **`100.0%`** | `-1,153.1 MB` |
 | `B=8, P=512, +47` | `285.80` | `495.29` (`1.733×` vs `785.07` v4) | `0.968684` | **`100.0%`** | `-1,157.4 MB` |
 
-### C. Profil **ULTRA-SPEED v1 (`verified_t4_sm75`) & v2 Turbo (`unverified_no_gpu`)**
-Séparé des chemins sans perte et de `bench_t4_maxspeed_e2e.py` :
+### C. Profil **ULTRA-SPEED v1 & v2 Turbo (`verified_t4_sm75`, standalone GB10 v1 `verified_gb10_sm121`, `ultra_v2_gb10_sm121: unverified_no_gpu`)**
+Séparé des chemins sans perte et de `bench_t4_maxspeed_e2e.py`, [`core/xeno_spear_policy.h`](../core/xeno_spear_policy.h) + [`core/cuda/xeno_maxspeed_cuda.cu`](../core/cuda/xeno_maxspeed_cuda.cu) (`18` symboles `extern "C" int`) + [`benchmarks/bench_t4_ultraspeed_e2e.py`](../benchmarks/bench_t4_ultraspeed_e2e.py) :
 - **Receipt `(8)` (`f7487a6`, `26/26` PASS, `sha256: 14c8407175b4a125b139fcfef64942591bfcfb85dac078903cf1016e8d386515`) — ULTRA-SPEED v1 `verified_t4_sm75`** :
   - `ultra_q4_full` E2E `Qwen2.5-0.5B` (`B=1`, `CUDAGraph`) : **`188.29 / 165.73 / 145.22 tok/s`** (**`5.226× / 4.487× / 3.779×`** vs FP16 SDPA, **`100.0%` greedy agree**, `-923.2 MB` à `4K`).
   - `ultra_q4_win576` (`sink=64, recent=512`) : **`187.31 / 184.44 / 186.66 tok/s`** (`5.199× / 4.994× / 4.857×`).
   - `Q2-SPEAR 4K×4K B=1` : `368.736 -> 86.933 us` (**`4.242×`**, **`385.98 GB/s`** eff. FP16, `cos=0.942438`).
-  - `RMSNorm+Q4 QKV` : **`2.652×`** (`Qwen2.5`, `cos=0.995947`) / **`2.465×`** (`Llama-8B`, `cos=0.995609`).
-  - `GQA Q4 KV` (`0.265625×`) `win576` : `D=64` **`3.415×`** (`cos=0.993599`) / `D=128` **`4.484×`** (`cos=0.996429`).
-  - Limite honnête v1 : `lm_head` recalculait `RMSNorm(x)` dans `37,984` blocs (`2.066 ms` Q4 / `1.778 ms` Q2 = `~39%` du token) ; `ultra_q2_ceiling` (`195.47 tok/s`) dégrade la qualité sans calibration (`logit_cos = -0.075..+0.149`, `greedy_agree = 1.56%`).
-- **ULTRA-SPEED v2 Turbo (`ultra_v2_t4_sm75: unverified_no_gpu`, `gb10_sm121: unverified_no_gpu`)** :
-  - **LUT `__shfl_sync` 1 cycle** en registres de warp + échelles factorisées + `uint4` (`8` FP16/load) + **0 SMEM / 0 `__syncthreads()`** sur les 6 fast paths `B=1` (`xeno_{q4,q2}_spear_{gemv,qkv,swiglu}_b1_kernel`).
-  - **`xeno_cuda_rmsnorm_f16`** (1 seul `RMSNorm` avant `lm_head`, mesure `b1_q4_us` ajoutée en section `5b`), **`xeno_cuda_rope_qk_f16`** (RoPE in-place sans PyTorch), **`xeno_cuda_{q4,q2}_spear_gemv_res_f16`** (residual-add fusionné).
-  - **4 profils E2E** dans [`benchmarks/bench_t4_ultraspeed_e2e.py`](../benchmarks/bench_t4_ultraspeed_e2e.py) : `ultra_q4_full`, `ultra_q4_win576`, **`ultra_mix_q4attn_q2mlp`** (`4/2/4`), `ultra_q2_ceiling` (`model_fp16_resident: true` documenté).
+  - Limite v1 : `lm_head` recalculait `RMSNorm(x)` dans `37,984` blocs (`2.066 ms` Q4 / `1.778 ms` Q2 = `~39%` du token).
+- **Receipt `(9)` (`f34bae4`, `26/26` PASS, `sha256: f59144dd5aa2dcadbd7f56d1baa280197e8f24cadf60136a21d59f9c54080027`) — ULTRA-SPEED v2 Turbo `verified_t4_sm75`** :
+  - **LUT `__shfl_sync` 1 cycle** en registres de warp + échelles factorisées + `uint4` (`8` FP16/load) + **0 SMEM / 0 `__syncthreads()`** sur les 6 fast paths `B=1` + `xeno_cuda_rmsnorm_f16` (1 seul `RMSNorm` avant `lm_head`) + `xeno_cuda_rope_qk_f16` + `xeno_cuda_{q4,q2}_spear_gemv_res_f16`.
+  - `Q4-SPEAR GEMV 4K×4K B=1` : `632.452 -> 95.231 us` (**`6.6412×`**, **`352.35 GB/s`**, `cos=0.995754`, `2.09×` vs v1) ; `B=8` `1156.848 us` (`0.7872×`, cuBLAS à `B>=4`).
+  - `Fused Q4 SwiGLU 4864×896 B=1` : `251.965 -> 54.815 us` (**`4.5966×`**, **`318.03 GB/s`**, `cos=0.991077`).
+  - `Q2-SPEAR GEMV` : `4K×4K B=1` `369.683 -> 42.910 us` (**`8.6152×`**, **`781.97 GB/s`** eff. FP16, `cos=0.942438`) ; `151936×896 B=1` `3280.394 -> 855.550 us` (**`3.8342×`**, **`318.24 GB/s`**, `cos=0.939208`).
+  - `lm_head 151936×896 B=1` : `fused_q4_us = 2312.917 us` (`1.4184×`) vs **`b1_q4_us = 867.914 us`** (**`3.7798×`**, **`313.71 GB/s`**, `b1_cosine_sim=0.995696`).
+  - `RMSNorm+Q4 QKV` : `(896/128/128)` `84.805 -> 31.579 us` (`2.6855×`, `cos=0.995947`) ; `(4096/1024/1024)` `801.989 -> 281.737 us` (`2.8466×`, `cos=0.995609`).
+  - `GQA Q4 KV` (`0.265625×`) `win576` : `D=64` `124.344 -> 37.786 us` (`3.2908×`, `cos=0.993599`) ; `D=128` `303.936 -> 67.176 us` (`4.5245×`, `cos=0.996429`).
+  - **E2E `Qwen2.5-0.5B-Instruct` Graph (`model_fp16_resident: true`)** :
+    - `MAX-SPEED` : `173.93 / 155.86 / 134.48 / 490.71 tok/s` (`4.877× / 4.227× / 4.518× / 2.059×`, **`100.0%` greedy agree**).
+    - `ultra_q4_full` (`512/2K/4K`) : **`335.45 / 274.32 / 223.00 tok/s`** (**`9.421× / 7.469× / 7.536×`**, greedy `75.0% / 100.0% / 100.0%`, `logit_cos 0.7718 / 0.3681 / 0.7712`, `-161.2 / +299.4 / +923.2 MB`).
+    - `ultra_q4_win576` : **`330.43 / 324.60 / 325.59 tok/s`** (`9.28× / 8.838× / 11.004×`, greedy `75.0% / 3.12% / 10.94%`).
+    - `ultra_mix_q4attn_q2mlp` (`0.1862×`) : `342.81 / 277.22 / 225.45 tok/s` — **NO-GO honnête en PTQ brut** (`logit_cos 0.397–0.486`, greedy `1.56%–3.12%`).
+    - `ultra_q2_ceiling` (`0.1406×`) : `351.28 / 318.29 / 345.27 tok/s` (`9.865× / 8.666× / 11.669×`, `logit_cos -0.074..0.253`, greedy `1.56%` — NO-GO sans calibration).
+- **DGX Spark GB10 (`sm_121`)** : standalone v1 + CSA2 **`verified_gb10_sm121`** (section 6 ci-dessous) ; **ULTRA-SPEED v2 Turbo sur GB10 : `ultra_v2_gb10_sm121: unverified_no_gpu`**.
 
 ```bash
 # Build & bench standalone (ARCH=sm_75 sur T4 ou ARCH=sm_121 sur DGX Spark GB10)
-make -C core/cuda ARCH=sm_75 libxeno_maxspeed_cuda.so bench_maxspeed_cuda
-./core/cuda/bench_maxspeed_cuda | tee /tmp/t4_maxspeed_cuda.json
+make -C core/cuda ARCH=sm_121 libxeno_maxspeed_cuda.so bench_maxspeed_cuda libxeno_dsv41_csa2_kv_cuda.so bench_dsv41_csa2_kv_cuda
+./core/cuda/bench_maxspeed_cuda | tee /tmp/gb10_maxspeed_cuda.json
+./core/cuda/bench_dsv41_csa2_kv_cuda | tee /tmp/gb10_dsv41_csa2_kv_cuda.json
 python3 benchmarks/bench_t4_maxspeed_e2e.py
 python3 benchmarks/bench_t4_ultraspeed_e2e.py
 ```
 
-*Statut : MAX-SPEED + ULTRA-SPEED v1 **`verified_t4_sm75`** (`f7487a6`, `26/26` PASS, `sha256: 14c8407175b4a125b139fcfef64942591bfcfb85dac078903cf1016e8d386515`) ; ULTRA-SPEED v2 Turbo **`ultra_v2_t4_sm75: unverified_no_gpu`** ; **`gb10_sm121: unverified_no_gpu`**.*
+---
+
+## 6. Résultats mesurés sur NVIDIA DGX Spark GB10 (`sm_121`, `eval_gb10_receipt.py`: `GO=24 NO-GO=9 FAIL=0`)
+
+Archive : [`docs/data/gb10_breakthrough_receipt_2026_12_26.json`](data/gb10_breakthrough_receipt_2026_12_26.json) · `sha256: dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f` · `base_git_sha: f7487a649dbb91e917293d8b19fb3ca6498d0476` · `NVIDIA GB10, driver 580.178.04, 121.69 GiB unified, cc=12.1` · `CUDA 13.0.88` · `zero_copy = 0` (`< 64 MiB` staging, co-résident avec serveur actif, `Shmem` delta `+0.13 MiB`).
+
+### A. Noyaux existants + `MAX-SPEED` + `ULTRA-SPEED` standalone
+| Workload (`NVIDIA GB10 sm_121`) | Baseline (`us`) | XENO (`us`) | Speedup (`×`) | Débit / Ratio / Qualité | Verdict |
+|---|---:|---:|---:|---|---|
+| `SplitZip BF16 32 MiB` (`enc / v1 dec / v2 vec8`) | — | — | `1.03×` (`v2` vs `v1`) | **`136.87 / 124.01 / 127.41 GB/s`**, `memcmp == 0` | Exact |
+| `SplitZip FP8 E5M2 16 MiB` (`dec`) | — | — | — | **`137.564 GB/s`**, `memcmp == 0` | Exact |
+| `Nibble-12b 4K×128 Split-K (32 CTAs)` | `5,064.18` | **`49.19`** | **`102.96×`** | `err = 5.588e-09` | **GO** |
+| `Qwen4 DeltaNet verify_chunk K=4 / 8 / 16` | `57.40 / 114.69 / 229.92` | **`22.55 / 34.84 / 57.18`** | **`2.55× / 3.29× / 4.02×`** | **`744.1 / 963.2 / 1,173.6 GB/s`**, `xor_diffs = 0` | **GO** |
+| `MLA 512+64 SplitZip-12b` (`Hq=32/4K, 32/16K, 128/4K`) | `692.2 / 2,177.1 / 3,181.3` | `678.5 / 2,223.4 / 3,101.0` | `1.02× / 0.98× / 1.03×` | `0.7504× / 0.7781×`, `err = 0.0`, `box_v = 0` | NO-GO (`<1.05×`) |
+| `Q4-SPEAR GEMV 4K×4K, B=1` | `225.591` | **`58.734`** | **`3.84×`** | **`571.30 GB/s`** eff. FP16, `cos = 0.995754` | **GO** |
+| `Q4-SPEAR GEMV 4K×4K, B=8` | `269.050` | `279.662` | `0.96×` | *(cuBLAS à `B>=4`)*, `cos = 0.995643` | NO-GO |
+| `Fused Q4 SwiGLU 4864×896, B=1` | `79.645` | **`36.105`** | **`2.21×`** | **`482.84 GB/s`**, `cos = 0.991077` | **GO** |
+| `MLA Q4 evict50` (`Hq=32/4K, 32/16K, 128/4K`) | `671.7 / 2,039.5 / 3,203.8` | **`347.3 / 1,120.2 / 1,785.7`** | **`1.93× / 1.82× / 1.79×`** | `0.2656× / 0.3472×`, `cos = 0.9965–0.9980` | **GO** |
+| `DeltaNet BF16-state K=1/4/8/16` | `14.3 / 22.5 / 34.8 / 57.2` | **`12.3 / 20.2 / 30.7 / 51.2`** | **`1.12×–1.16×`** | `1.0 MiB`, `cos = 0.999988–0.999991` | **GO** |
+| **`Learned CDF u32 (262K keys)`** | `29.141` | **`12.724`** | **`2.29×`** | **`0` mismatches (100 % exact)** | **GO** |
+| `ULTRA Q2-SPEAR GEMV 4K×4K, B=1` | `191.928` | **`57.502`** | **`3.34×`** | **`583.53 GB/s`**, `0.1406×`, `cos = 0.942438` | **GO** |
+| `ULTRA Q2-SPEAR lm_head 152K×896, B=1` | `1,367.406` | **`482.462`** | **`2.83×`** | **`564.33 GB/s`**, `0.1406×`, `cos = 0.939208` | **GO** |
+| `ULTRA Fused RMSNorm+Q4 lm_head 152K×896` | `1,336.101` | **`642.510`** | **`2.08×`** | **`423.76 GB/s`**, `cos = 0.995695` | **GO** |
+| `ULTRA Fused RMSNorm+Q4 QKV (896 / 4096)` | `49.935 / 386.057` | **`10.985 / 94.881`** | **`4.55× / 4.07×`** | `cos = 0.995947 / 0.995609` | **GO** |
+| `ULTRA GQA Q4 KV win576 (14/2 d=64, 32/8 d=128)` | `75.974 / 102.390` | **`24.766 / 32.819`** | **`3.07× / 3.12×`** | `0.2656×`, `cos = 0.993599 / 0.996429` | **GO** |
+
+### B. Nouveau noyau `DeepSeek-V4.1-Flash` CSA2 `448+64` ([`core/cuda/xeno_dsv41_csa2_kv_cuda.cu`](../core/cuda/xeno_dsv41_csa2_kv_cuda.cu))
+Dans `TensorFold`, le cache **CSA2** de `DeepSeek-V4.1-Flash-1214` mesure **`584 B/tok`** (`448 B` FP8 E4M3 `7×64` + `8 B` UE8M0 + `128 B` BF16 RoPE), **et non** `1,152 B/tok` BF16 `512+64`. Le noyau `xeno_dsv41_csa2_kv_cuda.cu` aligne la géométrie exacte `448+64` :
+
+| Config (`Hq, T, mode`) | `FP8 584 B` (`us`) | `SplitZip-FP8 528 B*` (`us`, `×`, `err`) | **`Q4-SPEAR 368 B` (`us`, `×`, `cos`)** |
+|---|---:|---:|---:|
+| `Hq=32, T=4096, dense` | `668.142` | `1,841.606` (`0.36×`, `0.0`) | **`627.880`** (**`1.064×` GO**, `0.995124`) |
+| `Hq=128, T=4096, dense` | `2,887.611` | `3,004.261` (`0.96×`, `0.0`) | **`2,720.594`** (**`1.061×` GO**, `0.995136`) |
+| `Hq=128, T=16384, dense` | `9,798.561` | `12,360.320` (`0.79×`, `0.0`) | `9,555.521` (`1.025×` NO-GO, `0.996924`) |
+| `Hq=128, T=16384, sparse (2048)` | `1,533.733` | `1,575.453` (`0.97×`, `0.0`) | **`1,430.740`** (**`1.072×` GO**, `0.994940`) |
+
+*\*Constat honnête (`NO-GO` sans perte) :* sur du `FP8 E4M3` déjà mis à l'échelle par tuile `UE8M0` de 64 éléments, les 16 exposants `4 bits` sont étalés → **`239,148` escapes (`3.26%`)** à `5 B/escape`, ce qui porte `SplitZip-FP8 E4M3` à **`1.02908×` (`601 B/tok`)** malgré `memcmp == 0` et `max_abs_err == 0.0`. À l'inverse, **`CSA2 Q4-SPEAR 448+64` (`368 B/tok`)** réduit l'empreinte KV UMA de **`-37.0%` (`0.63014×`)** tout en accélérant l'attention sparse CSA2 de **`+7.2%` (`1.0720×`)** avec `cos = 0.9949–0.9969`.
+
+*Statut : MAX-SPEED + ULTRA-SPEED v1/v2 Turbo **`verified_t4_sm75`** (`f34bae4`, `26/26` PASS, `sha256: f59144dd5aa2dcadbd7f56d1baa280197e8f24cadf60136a21d59f9c54080027`) ; standalone GB10 v1 + CSA2 **`verified_gb10_sm121`** (`20/20` invariants PASS, `eval_gb10_receipt.py`: `GO=24 NO-GO=9 FAIL=0`) ; **`ultra_v2_gb10_sm121: unverified_no_gpu`**.*

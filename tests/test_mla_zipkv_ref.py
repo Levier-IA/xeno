@@ -198,7 +198,7 @@ def test_new_cuda_kernels_invariants() -> None:
     for path, entrypoints in expected.items():
         text = path.read_text(encoding="utf-8")
         assert "SPDX-License-Identifier: MIT" in text, f"Missing MIT SPDX in {path}"
-        assert "unverified_no_gpu" in text, f"Missing honest status tag in {path}"
+        assert "verified_gb10_sm121" in text or "unverified_no_gpu" in text, f"Missing honest status tag in {path}"
         # Ban actual calls to cudaHostRegisterMapped (allow prohibition comment).
         code_lines = [
             ln for ln in text.splitlines()

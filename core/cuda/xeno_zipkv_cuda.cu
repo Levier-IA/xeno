@@ -14,7 +14,11 @@
  *     SplitZip FP8 E5M2 84.372 GB/s dec (memcmp == 0),
  *     Nibble-12b 4K d=128 attend v1 1-warp 4925.44 us (err = 1.043e-07),
  *     v2 Split-K (32 CTAs x 4 warps) 45.40 us (108.49x vs v1, max_abs_err = 5.588e-09).
- *   - gb10_sm121: unverified_no_gpu
+ *   - gb10_sm121: verified_gb10_sm121 standalone (NVIDIA GB10, 580.178.04, cc=12.1,
+ *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
+ *     sha256 dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f):
+ *     BF16 enc 136.870 / v1 dec 124.014 / v2 vec8 dec 127.411 GB/s (memcmp == 0),
+ *     FP8 E5M2 137.564 GB/s (memcmp == 0), Nibble-12b Split-K 49.19 us (102.96x, err = 5.588e-09).
  *
  * DGX Spark (GB10 sm_121) constraints:
  *   - zero_copy = 0: bounded cudaMalloc staging ONLY; NEVER cudaHostRegisterMapped.

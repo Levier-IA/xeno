@@ -20,17 +20,30 @@
  *     E2E Qwen2.5-0.5B Graph 152.14 / 137.99 / 120.36 / 495.29 tok/s
  *     (4.225x / 3.663x / 4.107x / 1.733x vs FP16 SDPA, 100.0% greedy agree,
  *     logit_cos 0.968-0.976, -120.3 to -1157.4 MB peak VRAM).
- *   - ultra_speed_t4_sm75: verified_t4_sm75 (Tesla T4, git_sha f7487a649dbb91e917293d8b19fb3ca6498d0476,
- *     26/26 PASS, receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
+ *   - ultra_speed_t4_sm75: verified_t4_sm75 (Tesla T4, Receipt (8) f7487a6, 26/26 PASS,
  *     sha256 14c8407175b4a125b139fcfef64942591bfcfb85dac078903cf1016e8d386515):
  *     ultra_q4_full 188.29/165.73/145.22 tok/s (5.226x/4.487x/3.779x, 100.0% greedy agree);
- *     ultra_q4_win576 187.31/184.44/186.66 tok/s (5.199x/4.994x/4.857x);
- *     Q2-SPEAR 4Kx4K B=1 86.93 us (4.242x, 385.98 GB/s eff. FP16, cos=0.9424);
- *     RMSNorm+Q4 QKV 2.652x/2.465x (cos=0.9956-0.9959);
- *     GQA Q4 KV win576 3.415x (D=64, cos=0.9936) / 4.484x (D=128, cos=0.9964).
- *   - ultra_v2_t4_sm75: unverified_no_gpu (new 0-SMEM shfl-LUT B=1 fast paths,
- *     standalone rmsnorm_f16, in-place rope_qk_f16, residual-add Q4/Q2 GEMV).
- *   - gb10_sm121: unverified_no_gpu
+ *     ultra_q4_win576 187.31/184.44/186.66 tok/s; Q2-SPEAR 4Kx4K 86.93 us (4.242x, 385.98 GB/s).
+ *   - ultra_v2_t4_sm75: verified_t4_sm75 (Tesla T4, Receipt (9) f34bae497f357734ebe072061d05da3f6b7fd788,
+ *     26/26 PASS, receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
+ *     sha256 f59144dd5aa2dcadbd7f56d1baa280197e8f24cadf60136a21d59f9c54080027):
+ *     Q4 GEMV 4Kx4K 95.231 us (6.641x, 352.35 GB/s, cos=0.9958), SwiGLU 54.815 us (4.597x, 318.03 GB/s);
+ *     Q2 GEMV 4Kx4K 42.910 us (8.615x, 781.97 GB/s, cos=0.9424), 152K Q2 855.55 us (3.834x, 318.24 GB/s);
+ *     lm_head b1_q4_us 867.914 us (3.780x, 313.71 GB/s, cos=0.9957 vs fused 2312.92 us);
+ *     GQA Q4 win576 37.79 us (3.291x, D=64) / 67.18 us (4.525x, D=128);
+ *     MAX-SPEED E2E 173.93/155.86/134.48/490.71 tok/s (100.0% greedy agree);
+ *     ultra_q4_full 335.45/274.32/223.00 tok/s (9.421x/7.469x/7.536x, greedy 75.0%/100.0%/100.0%);
+ *     ultra_q4_win576 330.43/324.60/325.59 tok/s; ultra_q2_ceiling 351.28/318.29/345.27 tok/s;
+ *     ultra_mix_q4attn_q2mlp NO-GO in raw PTQ (greedy 1.56%-3.12%, logit_cos 0.397-0.486).
+ *   - gb10_sm121: verified_gb10_sm121 standalone (v1 f7487a6, NVIDIA GB10, 580.178.04, cc=12.1,
+ *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
+ *     sha256 dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f, GO=24 NO-GO=9 FAIL=0):
+ *     W4A16 GEMV 4Kx4K B=1 58.734 us (3.841x, 571.3 GB/s), B=8 279.662 us (0.962x — cuBLAS at B>=4);
+ *     SwiGLU B=1 36.105 us (2.206x, 482.8 GB/s); MLA Q4 evict50 1.794x-1.934x;
+ *     DeltaNet BF16-state 12.35-51.24 us; Learned CDF u32 12.724 us (2.290x, 0 mismatches);
+ *     ULTRA v1: Q2 4Kx4K 57.502 us (3.338x, 583.5 GB/s), Q2 lm_head 482.462 us (2.834x),
+ *     RMSNorm+Q4 lm_head 642.510 us (2.080x), QKV 4.546x/4.069x, GQA Q4 win576 3.068x/3.120x.
+ *   - ultra_v2_gb10_sm121: unverified_no_gpu (v2 Turbo 0-SMEM fast paths not yet rerun on GB10).
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4d) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MAXSPEED_CUDA_MAIN -Icore \
  *            core/cuda/xeno_maxspeed_cuda.cu -o /tmp/bench_maxspeed_t4

@@ -1,8 +1,9 @@
 # XENO Speed Breakthroughs Report — AVX2 `vpshufb` × Certified B&B ZipKV × DeltaNet Chunk Verify (2026-12-26)
 
-**Status:** `[measured]` on CPU (Linux `x86_64`, 4× vCPU, GCC 13.3, `-ffp-contract=off`) **and** Tesla T4 (`sm_75`, `18/18` PASS on CUDA v1+v2 + Full-Stack v4 `auto_gqa_vec` + `auto_gated_vh` + `CUDAGraph` + Qwen4 `GatedDeltaNet` CUDA + DeepSeek-V4.1 absorbed MLA `c_KV` SplitZip CUDA vs PyTorch `2.14.1+cu130` FP16 SDPA); `GB10 sm_121` remains `unverified_no_gpu`.
+**Status:** `[measured]` on CPU (Linux `x86_64`, 4× vCPU, GCC 13.3, `-ffp-contract=off`), Tesla T4 (`sm_75`, Receipt `(9)` `26/26` PASS incl. Full-Stack v4 + MAX-SPEED + **ULTRA-SPEED v2 Turbo `335.45 tok/s` / `Q2 781.97 GB/s`**), **and standalone NVIDIA DGX Spark GB10 (`sm_121`, `20/20` invariants PASS, `eval_gb10_receipt.py` `GO=24 NO-GO=9 FAIL=0`)**. `ultra_v2_gb10_sm121: unverified_no_gpu`.
 **Claims Receipt (CPU):** [`docs/data/breakthroughs_2026_12_26.json`](data/breakthroughs_2026_12_26.json) (`sha256`: `27592b7798672a6a6cd6c9ef6056bf069537da8efe4de2d16290a7c2fe9946de`).
-**Claims Receipt (T4 `sm_75`):** [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json) (`git_sha`: `88ae98c3cee85daea1146288aab727c4ac2772e7`, `sha256`: `2abf715b9fb15f58ac111bf7a05de7294728cf00328f1645ddc611a0249a7432`).
+**Claims Receipt (T4 `sm_75`):** [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json) (`git_sha`: `f34bae497f357734ebe072061d05da3f6b7fd788`, `sha256`: `f59144dd5aa2dcadbd7f56d1baa280197e8f24cadf60136a21d59f9c54080027`).
+**Claims Receipt (GB10 `sm_121`, standalone v1):** [`docs/data/gb10_breakthrough_receipt_2026_12_26.json`](data/gb10_breakthrough_receipt_2026_12_26.json) (`base_git_sha`: `f7487a649dbb91e917293d8b19fb3ca6498d0476`, `sha256`: `dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f`).
 
 ## 1. Breakthroughs Shipped
 1. **AVX2 `vpshufb` 32-Lane In-Register SplitZip Decode & Zero-Writeback Fused Nibble-12b Attention** ([`core/xeno_zipkv.h`](../core/xeno_zipkv.h)):
@@ -118,7 +119,7 @@
   2. **`per_hq_vec` vs `shared`:** vectorized per-`Hq` Split-K beat `shared` across **all 7** T4 micro geometries (incl. `Llama-8B-GQA 4K` `218.63` vs `482.09 us`, **`1.096×`** vs SDPA, and `Qwen2.5-0.5B 4K` **`3.460×`**). Batched `Llama-8B-GQA B=4 T=4096` remains `0.620×` vs Flash/cuDNN FP16 SDPA.
   3. **Pruning on isotropic data:** both `Holder-KV` (`cutoff=20.0`) and MLA `576-d` box pruning (`cutoff=14.0` on isotropic test data) prune `0.0%` while maintaining `box_violations = 0`.
   4. **Q4-SPEAR batch crossover:** W4A16 shines at `B=1` (**`4.225×`** E2E, `3.103×` GEMV) while `B=8` GEMV drops to `0.788×` vs dense (`495.29` vs `785.07 tok/s` v4 cuBLAS); dispatch W4A16 at `B<=2` and cuBLAS FP16 at `B>=4`.
-- **Status:** v1, v2, Full-Stack v3/v4, `xeno_deltanet_cuda.cu`, `xeno_mla_zipkv_cuda.cu`, and `xeno_maxspeed_cuda.cu` are **`verified_t4_sm75`**; `GB10 sm_121` remains honestly tagged **`unverified_no_gpu`**.
+- **Status:** v1, v2, Full-Stack v3/v4, `xeno_deltanet_cuda.cu`, `xeno_mla_zipkv_cuda.cu`, and `xeno_maxspeed_cuda.cu` (incl. **ULTRA-SPEED v1 + v2 Turbo**) are **`verified_t4_sm75`** (Receipt `(9)` `f34bae4`, `26/26` PASS, `ultra_q4_full 335.45 tok/s 9.421×`, `Q2 4K×4K 781.97 GB/s 8.615×`), and all standalone C++/CUDA v1 suites (plus `xeno_dsv41_csa2_kv_cuda.cu`) are **`verified_gb10_sm121`** (**`20/20` invariants PASS**, `eval_gb10_receipt.py`: **`GO=24 NO-GO=9 FAIL=0`**, [`docs/data/gb10_breakthrough_receipt_2026_12_26.json`](data/gb10_breakthrough_receipt_2026_12_26.json)). **`ultra_v2_gb10_sm121: unverified_no_gpu`**. PyTorch E2E `Qwen2.5-0.5B` Graph remains `verified_t4_sm75` only.
 
 ## 3. Verification Matrix
 - **GCC 13.3 `-O3 -mavx2 -mfma -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG`**: `tests/test_zipkv.c` PASS, `tests/test_deltanet.c` PASS.
