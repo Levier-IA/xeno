@@ -91,6 +91,16 @@ def build_and_load_bridge() -> ctypes.CDLL:
     ]
     lib.xeno_cuda_attend_gqa_shared_splitk_f16.restype = ctypes.c_int
 
+    lib.xeno_cuda_attend_gqa_splitk_vec_f16.argtypes = [
+        vp,
+        vp, vp, vp, vp, vp,
+        vp, vp, vp, vp, vp,
+        vp, vp,
+        u32, u32, u32, u32, vp, u32, u32, u32, u32, f32,
+        vp, vp, vp, vp, vp,
+    ]
+    lib.xeno_cuda_attend_gqa_splitk_vec_f16.restype = ctypes.c_int
+
     lib.xeno_cuda_vocab_horizon_argmax_f16.argtypes = [
         vp, vp, vp, vp, vp,
         u32, u32, u32, u32,
@@ -116,7 +126,7 @@ def calibrate_bf16_gpu(x_bf16: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor
 
 
 class ZipKvGpuLayerSlab:
-    """Lossless SplitZip-12b GPU KV slab + FP32 Holder page boxes (PAGE=16) for one layer."""
+    """Lossless SplitZip-12b GPU KV slab + optional FP32 Holder page boxes (PAGE=16) for one layer."""
 
     def __init__(
         self,
@@ -129,6 +139,7 @@ class ZipKvGpuLayerSlab:
         device: torch.device,
         num_splits: int = 32,
         esc_frac: int = 16,
+        with_boxes: bool = True,
     ) -> None:
         self.lib = lib
         self.B = B
@@ -136,7 +147,8 @@ class ZipKvGpuLayerSlab:
         self.Hkv = Hkv
         self.BHkv = B * Hkv
         self.max_seq = max_seq
-        self.max_pages = (max_seq + PAGE_SIZE - 1) // PAGE_SIZE
+        self.with_boxes = with_boxes
+        self.max_pages = ((max_seq + PAGE_SIZE - 1) // PAGE_SIZE) if with_boxes else 0
         self.D = head_dim
         self.device = device
         self.num_splits = num_splits
@@ -149,8 +161,12 @@ class ZipKvGpuLayerSlab:
         self.k_ee = torch.empty((self.BHkv, self.esc_cap), dtype=torch.uint8, device=device)
         self.k_ec = torch.zeros((self.BHkv,), dtype=torch.int32, device=device)
 
-        self.k_lo = torch.full((self.BHkv, self.max_pages, head_dim), 1e30, dtype=torch.float32, device=device)
-        self.k_hi = torch.full((self.BHkv, self.max_pages, head_dim), -1e30, dtype=torch.float32, device=device)
+        if with_boxes:
+            self.k_lo: Optional[torch.Tensor] = torch.full((self.BHkv, self.max_pages, head_dim), 1e30, dtype=torch.float32, device=device)
+            self.k_hi: Optional[torch.Tensor] = torch.full((self.BHkv, self.max_pages, head_dim), -1e30, dtype=torch.float32, device=device)
+        else:
+            self.k_lo = None
+            self.k_hi = None
 
         self.v_codes = torch.empty((self.BHkv, max_seq, head_dim // 2), dtype=torch.uint8, device=device)
         self.v_sm = torch.empty((self.BHkv, max_seq, head_dim), dtype=torch.uint8, device=device)
@@ -169,15 +185,16 @@ class ZipKvGpuLayerSlab:
         self.out_buf = torch.empty((B, Hq, 1, head_dim), dtype=torch.float16, device=device)
 
     def reset_and_prefill(self, k_f16: torch.Tensor, v_f16: torch.Tensor) -> None:
-        """k_f16, v_f16: [B, Hkv, T, D]. Calibrates & packs SplitZip-12b slabs + page boxes."""
+        """k_f16, v_f16: [B, Hkv, T, D]. Calibrates & packs SplitZip-12b slabs (+ page boxes if enabled)."""
         k_bf16 = k_f16.to(torch.bfloat16).contiguous()
         v_bf16 = v_f16.to(torch.bfloat16).contiguous()
         self.k_e2c, self.k_c2e = calibrate_bf16_gpu(k_bf16)
         self.v_e2c, self.v_c2e = calibrate_bf16_gpu(v_bf16)
         self.k_ec.zero_()
         self.v_ec.zero_()
-        self.k_lo.fill_(1e30)
-        self.k_hi.fill_(-1e30)
+        if self.k_lo is not None and self.k_hi is not None:
+            self.k_lo.fill_(1e30)
+            self.k_hi.fill_(-1e30)
         self.cur_seq = 0
         self.append_v2(k_bf16, v_bf16)
 
@@ -193,11 +210,13 @@ class ZipKvGpuLayerSlab:
         v_c = v_bf16.contiguous()
         sp = _cur_stream_ptr() if stream_ptr is None else stream_ptr
         cs_ptr = int(cur_seq_dev.data_ptr()) if cur_seq_dev is not None else 0
+        lo_ptr = int(self.k_lo.data_ptr()) if self.k_lo is not None else 0
+        hi_ptr = int(self.k_hi.data_ptr()) if self.k_hi is not None else 0
         rc1 = self.lib.xeno_cuda_append_bf16_heads_v2(
             k_c.data_ptr(), self.BHkv, n_new, self.cur_seq, cs_ptr, self.max_seq, self.D,
             self.k_e2c.data_ptr(), self.k_codes.data_ptr(), self.k_sm.data_ptr(),
             self.k_ep.data_ptr(), self.k_ee.data_ptr(), self.k_ec.data_ptr(), self.esc_cap,
-            self.k_lo.data_ptr(), self.k_hi.data_ptr(), self.max_pages, sp,
+            lo_ptr, hi_ptr, self.max_pages, sp,
         )
         rc2 = self.lib.xeno_cuda_append_bf16_heads_v2(
             v_c.data_ptr(), self.BHkv, n_new, self.cur_seq, cs_ptr, self.max_seq, self.D,
@@ -223,13 +242,15 @@ class ZipKvGpuLayerSlab:
         qc = q_f16.contiguous()
         sp = _cur_stream_ptr() if stream_ptr is None else stream_ptr
         cs_ptr = int(cur_seq_dev.data_ptr()) if cur_seq_dev is not None else 0
+        lo_ptr = int(self.k_lo.data_ptr()) if self.k_lo is not None else 0
+        hi_ptr = int(self.k_hi.data_ptr()) if self.k_hi is not None else 0
         pr_ptr = int(pruned_cnt.data_ptr()) if pruned_cnt is not None else 0
         tot_ptr = int(total_cnt.data_ptr()) if total_cnt is not None else 0
         rc = self.lib.xeno_cuda_attend_gqa_shared_splitk_f16(
             qc.data_ptr(),
             self.k_codes.data_ptr(), self.k_sm.data_ptr(),
             self.k_ep.data_ptr(), self.k_ee.data_ptr(), self.k_ec.data_ptr(),
-            self.k_lo.data_ptr(), self.k_hi.data_ptr(),
+            lo_ptr, hi_ptr,
             self.v_codes.data_ptr(), self.v_sm.data_ptr(),
             self.v_ep.data_ptr(), self.v_ee.data_ptr(), self.v_ec.data_ptr(),
             self.k_c2e.data_ptr(), self.v_c2e.data_ptr(),
@@ -244,6 +265,43 @@ class ZipKvGpuLayerSlab:
             raise RuntimeError(f"xeno_cuda_attend_gqa_shared_splitk_f16 failed: rc={rc}")
         return self.out_buf
 
+    def attend_vec_per_hq(
+        self,
+        q_f16: torch.Tensor,
+        scale: float,
+        cur_seq_dev: Optional[torch.Tensor] = None,
+        stream_ptr: Optional[int] = None,
+    ) -> torch.Tensor:
+        qc = q_f16.contiguous()
+        sp = _cur_stream_ptr() if stream_ptr is None else stream_ptr
+        cs_ptr = int(cur_seq_dev.data_ptr()) if cur_seq_dev is not None else 0
+        rc = self.lib.xeno_cuda_attend_gqa_splitk_vec_f16(
+            qc.data_ptr(),
+            self.k_codes.data_ptr(), self.k_sm.data_ptr(),
+            self.k_ep.data_ptr(), self.k_ee.data_ptr(), self.k_ec.data_ptr(),
+            self.v_codes.data_ptr(), self.v_sm.data_ptr(),
+            self.v_ep.data_ptr(), self.v_ee.data_ptr(), self.v_ec.data_ptr(),
+            self.k_c2e.data_ptr(), self.v_c2e.data_ptr(),
+            self.B, self.Hq, self.Hkv, self.cur_seq, cs_ptr,
+            self.max_seq, self.D, self.esc_cap, self.num_splits, float(scale),
+            self.pm.data_ptr(), self.pl.data_ptr(), self.po.data_ptr(), self.out_buf.data_ptr(),
+            sp,
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_cuda_attend_gqa_splitk_vec_f16 failed: rc={rc}")
+        return self.out_buf
+
+    def attend_auto(
+        self,
+        q_f16: torch.Tensor,
+        scale: float,
+        cur_seq_dev: Optional[torch.Tensor] = None,
+        stream_ptr: Optional[int] = None,
+    ) -> torch.Tensor:
+        if (self.Hq // self.Hkv) > 4 or self.D == 64:
+            return self.attend_vec_per_hq(q_f16, scale, cur_seq_dev=cur_seq_dev, stream_ptr=stream_ptr)
+        return self.attend_shared(q_f16, scale, cur_seq_dev=cur_seq_dev, holder_cutoff=0.0, stream_ptr=stream_ptr)
+
     def used_kv_bytes(self, seq_len: Optional[int] = None) -> int:
         n_tok = self.cur_seq if seq_len is None else seq_len
         k_esc = int(self.k_ec.to(torch.int64).sum().item())
@@ -252,6 +310,8 @@ class ZipKvGpuLayerSlab:
         return dense_per_seq + (k_esc + v_esc) * 5
 
     def box_bytes(self, seq_len: Optional[int] = None) -> int:
+        if not self.with_boxes:
+            return 0
         n_tok = self.cur_seq if seq_len is None else seq_len
         n_pages = (n_tok + PAGE_SIZE - 1) // PAGE_SIZE
         return self.BHkv * n_pages * self.D * 4 * 2
@@ -441,7 +501,7 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
             k = k_p.view(B, Hkv, T, D).contiguous()
         scale = 1.0 / math.sqrt(float(D))
 
-        slab = ZipKvGpuLayerSlab(lib, B, Hq, Hkv, T, D, device, num_splits=splits)
+        slab = ZipKvGpuLayerSlab(lib, B, Hq, Hkv, T, D, device, num_splits=splits, with_boxes=True)
         slab.reset_and_prefill(k, v)
         torch.cuda.synchronize()
 
@@ -458,11 +518,13 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
         )
 
         ref = _sdpa_gqa(q, k.to(torch.bfloat16).to(torch.float16), v.to(torch.bfloat16).to(torch.float16), scale, sdpa_has_gqa)
+        got_phq = slab.attend_vec_per_hq(q, scale).clone()
         got_full = slab.attend_shared(q, scale, holder_cutoff=0.0).clone()
         pruned_cnt.zero_()
         total_cnt.zero_()
         got_hold = slab.attend_shared(q, scale, holder_cutoff=HOLDER_CUTOFF_DEFAULT, pruned_cnt=pruned_cnt, total_cnt=total_cnt).clone()
         torch.cuda.synchronize()
+        err_phq = float((got_phq - ref).abs().max().item())
         err_full = float((got_full - ref).abs().max().item())
         err_hold = float((got_hold - ref).abs().max().item())
         tot_p = int(total_cnt.item())
@@ -478,6 +540,16 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
         ev1.record()
         torch.cuda.synchronize()
         sdpa_us = ev0.elapsed_time(ev1) * 1e3 / iters
+
+        for _ in range(warm):
+            _ = slab.attend_vec_per_hq(q, scale)
+        torch.cuda.synchronize()
+        ev0.record()
+        for _ in range(iters):
+            _ = slab.attend_vec_per_hq(q, scale)
+        ev1.record()
+        torch.cuda.synchronize()
+        phq_us = ev0.elapsed_time(ev1) * 1e3 / iters
 
         for _ in range(warm):
             _ = slab.attend_shared(q, scale, holder_cutoff=0.0)
@@ -499,6 +571,7 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
         torch.cuda.synchronize()
         holder_us = ev0.elapsed_time(ev1) * 1e3 / iters
 
+        best_us = min(phq_us, shared_us, holder_us)
         raw_bytes = k.numel() * 2 + v.numel() * 2
         used_bytes = slab.used_kv_bytes()
         row = {
@@ -506,25 +579,31 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
             "clustered": clustered,
             "sdpa_has_enable_gqa": sdpa_has_gqa,
             "sdpa_us": round(sdpa_us, 2),
+            "zipkv_per_hq_vec_us": round(phq_us, 2),
             "zipkv_shared_us": round(shared_us, 2),
             "zipkv_holder_us": round(holder_us, 2),
+            "best_zipkv_us": round(best_us, 2),
+            "per_hq_vec_speedup_vs_sdpa_x": round(sdpa_us / phq_us, 3),
             "shared_speedup_vs_sdpa_x": round(sdpa_us / shared_us, 3),
             "holder_speedup_vs_sdpa_x": round(sdpa_us / holder_us, 3),
+            "best_speedup_vs_sdpa_x": round(sdpa_us / best_us, 3),
             "holder_pruned_pct": pruned_pct,
             "box_violations": box_viol,
             "esc_overflow": esc_overflow,
             "kv_ratio": round(used_bytes / raw_bytes, 4),
+            "max_abs_err_per_hq": round(err_phq, 6),
             "max_abs_err_shared": round(err_full, 6),
             "max_abs_err_holder": round(err_hold, 6),
         }
         results.append(row)
         print(
             f"[attn] {label:22s} B={B} T={T:4d} D={D:3d} | "
-            f"SDPA={sdpa_us:7.2f} us | Shared={shared_us:7.2f} ({sdpa_us/shared_us:.2f}x) | "
+            f"SDPA={sdpa_us:7.2f} us | PerHqV={phq_us:7.2f} ({sdpa_us/phq_us:.2f}x) | "
+            f"Shared={shared_us:7.2f} ({sdpa_us/shared_us:.2f}x) | "
             f"Holder={holder_us:7.2f} ({sdpa_us/holder_us:.2f}x, prn={pruned_pct:5.1f}%) | "
-            f"box_v={box_viol} ovf={esc_overflow} err={err_hold:.2e}"
+            f"box_v={box_viol} ovf={esc_overflow} err={err_phq:.2e}"
         )
-        del slab, q, k, v, ref, got_full, got_hold, k_bf16_f, k_min_ref, k_max_ref
+        del slab, q, k, v, ref, got_phq, got_full, got_hold, k_bf16_f, k_min_ref, k_max_ref
         torch.cuda.empty_cache()
     return results
 
@@ -642,6 +721,9 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
         "long-context autoregressive LLM decoding on Tesla T4 GPUs. "
     ) * 200
     vh_micro: List[Dict] = []
+    vh_active_by_b: Dict[int, bool] = {}
+    vh_micro_pruned_by_b: Dict[int, float] = {}
+    vh_perm_mb = vh.perm_mb() if vh is not None else 0.0
     if vh is not None:
         with torch.no_grad():
             ids_vh = tok(prompt_txt, return_tensors="pt", truncation=True, max_length=64).input_ids.to(device)
@@ -649,18 +731,35 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
             vh_micro = bench_vocab_horizon_micro(vh, model, h_real)
             del ids_vh, h_real
             torch.cuda.empty_cache()
+        for r in vh_micro:
+            rb = int(r["B"])
+            sw_a, sw_b = r["sweep_exact_match"].split("/", 1)
+            ex_a, ex_b = r["exact_match"].split("/", 1)
+            exact_ok = (sw_a == sw_b and int(sw_b) > 0 and ex_a == ex_b and int(ex_b) > 0)
+            vh_active_by_b[rb] = bool(exact_ok and float(r["speedup_x"]) > 1.05)
+            vh_micro_pruned_by_b[rb] = float(r["vh_pruned_pct"])
+        if not any(vh_active_by_b.values()):
+            print(
+                f"[vh-gate] DISABLED for E2E (no batch > 1.05x vs cuBLAS FP16 lm_head); "
+                f"freeing W_perm ({vh_perm_mb:.2f} MB)."
+            )
+            del vh
+            vh = None
+            vh_perm_mb = 0.0
+            torch.cuda.empty_cache()
+        else:
+            print(f"[vh-gate] active_by_B={vh_active_by_b}")
 
     results = []
     ev0 = torch.cuda.Event(enable_timing=True)
     ev1 = torch.cuda.Event(enable_timing=True)
-    holder_pruned = torch.zeros((1,), dtype=torch.int32, device=device)
-    holder_total = torch.zeros((1,), dtype=torch.int32, device=device)
 
     for B, T_prompt, n_gen in [(1, 512, 64), (1, 2048, 64), (1, 4096, 64), (8, 512, 48)]:
         ids_1 = tok(prompt_txt, return_tensors="pt", truncation=True, max_length=T_prompt).input_ids
         input_ids = ids_1.repeat(B, 1).to(device)
         actual_prompt = int(input_ids.shape[1])
         max_seq = actual_prompt + n_gen + 8
+        use_vh_b = bool(vh is not None and vh_active_by_b.get(B, False))
 
         # --- Path 1: Baseline HF FP16 SDPA greedy decode ---
         torch.cuda.reset_peak_memory_stats()
@@ -690,7 +789,10 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
         orig_fwds: Dict[int, object] = {}
         num_splits = 32 if B == 1 else 16
         cur_seq_dev_ref: List[Optional[torch.Tensor]] = [None]
-        track_holder = [True]
+        hq_cfg = model.config.num_attention_heads
+        hkv_cfg = model.config.num_key_value_heads
+        d_cfg = model.config.hidden_size // hq_cfg
+        attn_dispatch = "per_hq_vec" if ((hq_cfg // hkv_cfg) > 4 or d_cfg == 64) else "shared_hkv_vec"
 
         def _make_patched(layer_idx: int):
             def _fwd(
@@ -713,7 +815,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                 if q_len != 1:
                     slab = ZipKvGpuLayerSlab(
                         lib, bsz, q.shape[1], k.shape[1], max_seq, self_attn.head_dim,
-                        hidden_states.device, num_splits=num_splits,
+                        hidden_states.device, num_splits=num_splits, with_boxes=False,
                     )
                     slab.reset_and_prefill(k, v)
                     slabs[layer_idx] = slab
@@ -726,13 +828,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                 slab = slabs[layer_idx]
                 sp = _cur_stream_ptr()
                 slab.append_v2(k.to(torch.bfloat16), v.to(torch.bfloat16), cur_seq_dev=cur_seq_dev_ref[0], stream_ptr=sp)
-                ao = slab.attend_shared(
-                    q, scale, cur_seq_dev=cur_seq_dev_ref[0],
-                    holder_cutoff=HOLDER_CUTOFF_DEFAULT,
-                    pruned_cnt=holder_pruned if track_holder[0] else None,
-                    total_cnt=holder_total if track_holder[0] else None,
-                    stream_ptr=sp,
-                )
+                ao = slab.attend_auto(q, scale, cur_seq_dev=cur_seq_dev_ref[0], stream_ptr=sp)
                 ao = ao.transpose(1, 2).reshape(bsz, 1, -1).contiguous()
                 return self_attn.o_proj(ao), None
 
@@ -752,19 +848,16 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
             layer.self_attn.forward = _make_patched(li)
 
         try:
-            # --- Path 2: XENO Full-Stack Eager (Shared-GQA + Holder-KV + Vocab-Horizon) ---
-            holder_pruned.zero_()
-            holder_total.zero_()
-            if vh is not None:
+            # --- Path 2: XENO v4 Eager (auto GQA vec + auto-gated Vocab-Horizon / cuBLAS) ---
+            if use_vh_b and vh is not None:
                 vh.reset_stats()
             cur_seq_dev_ref[0] = None
-            track_holder[0] = True
             torch.cuda.reset_peak_memory_stats()
             with torch.no_grad():
                 pos_p = torch.arange(actual_prompt, device=device).unsqueeze(0).expand(B, -1)
                 h_p = model.model(input_ids=input_ids, position_ids=pos_p, use_cache=False).last_hidden_state[:, -1, :].contiguous()
                 out_id = torch.empty((B,), dtype=torch.int64, device=device)
-                if vh is not None:
+                if use_vh_b and vh is not None:
                     vh.argmax_into(h_p, out_id)
                     next_tok = out_id.unsqueeze(1).clone()
                 else:
@@ -775,7 +868,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                 for step in range(n_gen - 1):
                     pos_d = torch.full((B, 1), actual_prompt + step, dtype=torch.long, device=device)
                     h_d = _decode_one_step_direct(next_tok, pos_d)
-                    if vh is not None:
+                    if use_vh_b and vh is not None:
                         vh.argmax_into(h_d, out_id)
                         next_tok = out_id.unsqueeze(1).clone()
                     else:
@@ -789,12 +882,9 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
             eager_seq = torch.cat(eager_tokens, dim=1)
             eager_matched = int((eager_seq == base_seq).sum().item())
             total_gen = int(base_seq.numel())
-            h_tot = int(holder_total.item())
-            h_prn = int(holder_pruned.item())
-            eager_holder_pruned_pct = round(100.0 * h_prn / h_tot, 2) if h_tot > 0 else 0.0
-            eager_vh_pruned_pct = vh.pruned_pct() if vh is not None else 0.0
+            eager_vh_pruned_pct = vh.pruned_pct() if (use_vh_b and vh is not None) else vh_micro_pruned_by_b.get(B, 0.0)
 
-            # --- Path 3: XENO Full-Stack CUDA Graph ---
+            # --- Path 3: XENO v4 CUDA Graph ---
             graph_tok_s = None
             graph_speedup_x = None
             graph_exact_match = None
@@ -811,19 +901,19 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                     pos_p = torch.arange(actual_prompt, device=device).unsqueeze(0).expand(B, -1)
                     h_pg = model.model(input_ids=input_ids, position_ids=pos_p, use_cache=False).last_hidden_state[:, -1, :].contiguous()
                     out_id_pg = torch.empty((B,), dtype=torch.int64, device=device)
-                    if vh is not None:
+                    if use_vh_b and vh is not None:
                         vh.argmax_into(h_pg, out_id_pg)
                         first_tok_xeno = out_id_pg.unsqueeze(1).clone()
                     else:
                         first_tok_xeno = model.lm_head(h_pg).argmax(dim=-1, keepdim=True)
                 torch.cuda.synchronize()
 
-                # Snapshot exact post-prefill escape counts & partial last page boxes.
+                # Snapshot exact post-prefill escape counts (and partial page boxes if enabled).
                 page_snap = actual_prompt // PAGE_SIZE
                 snap_kec = {li: s.k_ec.clone() for li, s in slabs.items()}
                 snap_vec = {li: s.v_ec.clone() for li, s in slabs.items()}
-                snap_klo = {li: s.k_lo[:, page_snap:, :].clone() for li, s in slabs.items()}
-                snap_khi = {li: s.k_hi[:, page_snap:, :].clone() for li, s in slabs.items()}
+                snap_klo = {li: s.k_lo[:, page_snap:, :].clone() for li, s in slabs.items() if s.k_lo is not None}
+                snap_khi = {li: s.k_hi[:, page_snap:, :].clone() for li, s in slabs.items() if s.k_hi is not None}
 
                 static_tok = first_tok_xeno.clone()
                 static_pos = torch.full((B, 1), actual_prompt, dtype=torch.long, device=device)
@@ -834,18 +924,19 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                     for li, s in slabs.items():
                         s.k_ec.copy_(snap_kec[li])
                         s.v_ec.copy_(snap_vec[li])
-                        s.k_lo[:, page_snap:, :].copy_(snap_klo[li])
-                        s.k_hi[:, page_snap:, :].copy_(snap_khi[li])
+                        if s.k_lo is not None and li in snap_klo:
+                            s.k_lo[:, page_snap:, :].copy_(snap_klo[li])
+                        if s.k_hi is not None and li in snap_khi:
+                            s.k_hi[:, page_snap:, :].copy_(snap_khi[li])
                     static_tok.copy_(first_tok_xeno)
                     static_pos.fill_(actual_prompt)
                     static_cur_seq.fill_(actual_prompt)
 
                 cur_seq_dev_ref[0] = static_cur_seq
-                track_holder[0] = False
 
                 def _graph_step() -> None:
                     h_d = _decode_one_step_direct(static_tok, static_pos)
-                    if vh is not None:
+                    if use_vh_b and vh is not None:
                         vh.argmax_into(h_d, static_out_id, stream_ptr=_cur_stream_ptr())
                     else:
                         static_out_id.copy_(model.lm_head(h_d).argmax(dim=-1))
@@ -867,9 +958,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                     _graph_step()
 
                 _restore_post_prefill()
-                holder_pruned.zero_()
-                holder_total.zero_()
-                if vh is not None:
+                if use_vh_b and vh is not None:
                     vh.reset_stats()
                 graph_tokens = torch.empty((B, n_gen), dtype=torch.long, device=device)
                 graph_tokens[:, 0:1].copy_(first_tok_xeno)
@@ -890,7 +979,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
                 g_matched = int((graph_tokens == base_seq).sum().item())
                 graph_exact_match = f"{g_matched}/{total_gen}"
                 graph_vram_mb = round(torch.cuda.max_memory_allocated() / 1048576.0, 1)
-                graph_vh_pruned_pct = vh.pruned_pct() if vh is not None else 0.0
+                graph_vh_pruned_pct = vh.pruned_pct() if (use_vh_b and vh is not None) else vh_micro_pruned_by_b.get(B, 0.0)
                 total_seq_len = actual_prompt + n_gen - 1
                 used_kv_bytes = sum(s.used_kv_bytes(seq_len=total_seq_len) for s in slabs.values())
                 box_kv_bytes = sum(s.box_bytes(seq_len=total_seq_len) for s in slabs.values())
@@ -910,11 +999,15 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
             slabs.clear()
             torch.cuda.empty_cache()
 
+        vh_pruned_b = graph_vh_pruned_pct if graph_vh_pruned_pct is not None else eager_vh_pruned_pct
         row = {
             "model_id": model_id,
             "B": B,
             "prompt_tokens": actual_prompt,
             "gen_tokens": n_gen - 1,
+            "attn_dispatch": attn_dispatch,
+            "holder_active": False,
+            "vh_active": use_vh_b,
             "sdpa_tok_s": round(base_tok_s, 2),
             "zipkv_eager_tok_s": round(eager_tok_s, 2),
             "eager_speedup_vs_sdpa_x": round(eager_tok_s / base_tok_s, 3),
@@ -923,9 +1016,9 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
             "graph_speedup_vs_sdpa_x": graph_speedup_x,
             "graph_exact_match": graph_exact_match,
             "graph_error": graph_error,
-            "holder_pruned_pct": eager_holder_pruned_pct,
-            "vh_pruned_pct": graph_vh_pruned_pct if graph_vh_pruned_pct is not None else eager_vh_pruned_pct,
-            "vh_perm_mb": vh.perm_mb() if vh is not None else 0.0,
+            "holder_pruned_pct": 0.0,
+            "vh_pruned_pct": vh_pruned_b,
+            "vh_perm_mb": vh_perm_mb,
             "raw_fp16_kv_mb": round(raw_kv_bytes / 1048576.0, 2),
             "zipkv_used_kv_mb": round(used_kv_bytes / 1048576.0, 2),
             "zipkv_box_mb": round(box_kv_bytes / 1048576.0, 2),
@@ -936,10 +1029,9 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
         }
         results.append(row)
         print(
-            f"[e2e] B={B} P={actual_prompt:4d} +{n_gen-1} | "
+            f"[e2e] B={B} P={actual_prompt:4d} +{n_gen-1} [{attn_dispatch}, vh={use_vh_b}] | "
             f"SDPA={base_tok_s:6.2f} | Eager={eager_tok_s:6.2f} ({eager_tok_s/base_tok_s:.2f}x, {eager_matched}/{total_gen}) | "
             f"Graph={graph_tok_s} ({graph_speedup_x}x, {graph_exact_match}) | "
-            f"Holder={eager_holder_pruned_pct:.1f}% VH={row['vh_pruned_pct']:.1f}% | "
             f"KV={used_kv_bytes/1048576:.2f}/{raw_kv_bytes/1048576:.2f} MB ({used_kv_bytes/raw_kv_bytes:.3f})"
         )
     if vh is not None:
@@ -956,7 +1048,7 @@ def main() -> None:
         "gpu": torch.cuda.get_device_name(0),
         "compute_cap": ".".join(str(x) for x in torch.cuda.get_device_capability(0)),
         "torch": torch.__version__,
-        "stack": "shared_gqa_vec + holder_kv_p16 + vocab_horizon_t64 + cuda_graph",
+        "stack": "auto_gqa_vec (per_hq/shared) + auto_gated_vh + cuda_graph",
         "attention_micro_vs_sdpa": attn,
         "vocab_horizon_micro_vs_dense": vh_micro,
         "e2e_qwen25_05b_tok_s_vs_sdpa": e2e,

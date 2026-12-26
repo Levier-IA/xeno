@@ -32,6 +32,8 @@
  *     0 escape overflows). Honest bottlenecks: 1-stage L2-ball VH prunes
  *     1.6-1.83% (0.725x B=1, 0.096x B=8 vs cuBLAS FP16 lm_head); Holder
  *     cutoff=20 prunes 0.0%.
+ *   - v4 addition (xeno_cuda_attend_gqa_splitk_vec_f16): unverified_no_gpu
+ *     (vectorized per-Hq Split-K with d_cur_seq + stream_ptr; run on Colab T4).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -1238,6 +1240,237 @@ extern "C" int xeno_cuda_vocab_horizon_argmax_f16(
     );
     xeno_vh_extract_argmax_kernel<<<1u, 32u, 0, stream>>>(
         (const unsigned long long *)d_best_pack, (int64_t *)d_out_ids, B
+    );
+    return (int)cudaGetLastError();
+}
+
+/* ============================================================================
+ * v4 Vectorized Register-Resident Per-Hq Split-K (stream_ptr + d_cur_seq)
+ *   Reuses xeno_zkv_load_vec_f32<EPL> and keeps output accumulators in
+ *   registers across the token loop (zero smem bank traffic in hot loop).
+ *   Optimal for high G=Hq/Hkv or small D=64 (e.g. Qwen2.5-0.5B G=7, D=64).
+ *   grid = (num_splits, B * Hq), block = (128) [4 warps]
+ *   smem = (5 * head_dim) * sizeof(float)
+ * ========================================================================== */
+
+template <uint32_t EPL>
+__global__ void xeno_zipkv_attend_gqa_splitk_vec_kernel(
+    const __half *__restrict__ d_q,
+    const uint8_t *__restrict__ d_k_codes,
+    const uint8_t *__restrict__ d_k_sm,
+    const uint32_t *__restrict__ d_k_esc_pos,
+    const uint8_t *__restrict__ d_k_esc_exp,
+    const uint32_t *__restrict__ d_k_esc_cnt,
+    const uint8_t *__restrict__ d_v_codes,
+    const uint8_t *__restrict__ d_v_sm,
+    const uint32_t *__restrict__ d_v_esc_pos,
+    const uint8_t *__restrict__ d_v_esc_exp,
+    const uint32_t *__restrict__ d_v_esc_cnt,
+    const uint8_t *__restrict__ d_k_c2e,
+    const uint8_t *__restrict__ d_v_c2e,
+    uint32_t n_tokens_val,
+    const uint32_t *__restrict__ d_cur_seq,
+    uint32_t max_seq,
+    uint32_t Hq,
+    uint32_t Hkv,
+    uint32_t esc_cap,
+    float scale,
+    float *__restrict__ d_partial_m,
+    float *__restrict__ d_partial_l,
+    float *__restrict__ d_partial_out
+) {
+    constexpr uint32_t head_dim = 32u * EPL;
+
+    extern __shared__ float smem[];
+    float *s_q = smem;                  /* [head_dim] */
+    float *s_wout = smem + head_dim;    /* [4 * head_dim] */
+    __shared__ uint8_t s_kc2e[16];
+    __shared__ uint8_t s_vc2e[16];
+    __shared__ float s_wm[4];
+    __shared__ float s_wl[4];
+
+    uint32_t bhq = blockIdx.y;
+    uint32_t b = bhq / Hq;
+    uint32_t hq = bhq - b * Hq;
+    uint32_t g = Hq / Hkv;
+    uint32_t hkv = hq / g;
+    uint32_t bhkv = b * Hkv + hkv;
+
+    if (threadIdx.x < 16u) {
+        s_kc2e[threadIdx.x] = d_k_c2e[threadIdx.x];
+        s_vc2e[threadIdx.x] = d_v_c2e[threadIdx.x];
+    }
+    const __half *q_ptr = d_q + (size_t)bhq * head_dim;
+    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        s_q[d] = __half2float(q_ptr[d]);
+    }
+    __syncthreads();
+
+    uint32_t n_tokens = (d_cur_seq != NULL) ? (*d_cur_seq + 1u) : n_tokens_val;
+    if (n_tokens > max_seq) n_tokens = max_seq;
+
+    size_t head_elems = (size_t)max_seq * head_dim;
+    const uint8_t *k_codes = d_k_codes + (size_t)bhkv * (head_elems >> 1);
+    const uint8_t *k_sm = d_k_sm + (size_t)bhkv * head_elems;
+    const uint32_t *k_ep = d_k_esc_pos + (size_t)bhkv * esc_cap;
+    const uint8_t *k_ee = d_k_esc_exp + (size_t)bhkv * esc_cap;
+    uint32_t k_ec = d_k_esc_cnt[bhkv];
+
+    const uint8_t *v_codes = d_v_codes + (size_t)bhkv * (head_elems >> 1);
+    const uint8_t *v_sm = d_v_sm + (size_t)bhkv * head_elems;
+    const uint32_t *v_ep = d_v_esc_pos + (size_t)bhkv * esc_cap;
+    const uint8_t *v_ee = d_v_esc_exp + (size_t)bhkv * esc_cap;
+    uint32_t v_ec = d_v_esc_cnt[bhkv];
+
+    uint32_t tok_per_split = (n_tokens + gridDim.x - 1u) / gridDim.x;
+    uint32_t t_start = blockIdx.x * tok_per_split;
+    uint32_t t_end = t_start + tok_per_split;
+    if (t_end > n_tokens) t_end = n_tokens;
+
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t d0 = lane * EPL;
+
+    float q_reg[EPL];
+    float acc_v[EPL];
+    #pragma unroll
+    for (uint32_t e = 0u; e < EPL; ++e) {
+        q_reg[e] = s_q[d0 + e];
+        acc_v[e] = 0.0f;
+    }
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    for (uint32_t t = t_start + warp; t < t_end; t += 4u) {
+        float kv[EPL];
+        xeno_zkv_load_vec_f32<EPL>(k_codes, k_sm, k_ep, k_ee, k_ec, s_kc2e, t, head_dim, lane, kv);
+        float dot = 0.0f;
+        #pragma unroll
+        for (uint32_t e = 0u; e < EPL; ++e) {
+            dot += q_reg[e] * kv[e];
+        }
+        dot = xeno_zkv_warp_sum(dot);
+        float score = __shfl_sync(0xFFFFFFFFu, dot * scale, 0);
+        float m_new = fmaxf(m_run, score);
+        float alpha = (l_run == 0.0f) ? 0.0f : expf(m_run - m_new);
+        float beta = expf(score - m_new);
+        l_run = l_run * alpha + beta;
+        m_run = m_new;
+
+        float vv[EPL];
+        xeno_zkv_load_vec_f32<EPL>(v_codes, v_sm, v_ep, v_ee, v_ec, s_vc2e, t, head_dim, lane, vv);
+        #pragma unroll
+        for (uint32_t e = 0u; e < EPL; ++e) {
+            acc_v[e] = acc_v[e] * alpha + vv[e] * beta;
+        }
+    }
+
+    float *w_out = s_wout + (size_t)warp * head_dim + d0;
+    #pragma unroll
+    for (uint32_t e = 0u; e < EPL; ++e) {
+        w_out[e] = acc_v[e];
+    }
+    if (lane == 0u) {
+        s_wm[warp] = m_run;
+        s_wl[warp] = l_run;
+    }
+    __syncthreads();
+
+    float m_cta = -1e30f;
+    for (int w = 0; w < 4; ++w) {
+        if (s_wl[w] > 0.0f && s_wm[w] > m_cta) m_cta = s_wm[w];
+    }
+    float w_alpha[4];
+    float l_cta = 0.0f;
+    for (int w = 0; w < 4; ++w) {
+        if (s_wl[w] > 0.0f) {
+            w_alpha[w] = expf(s_wm[w] - m_cta);
+            l_cta += s_wl[w] * w_alpha[w];
+        } else {
+            w_alpha[w] = 0.0f;
+        }
+    }
+    size_t p_idx = (size_t)bhq * (size_t)gridDim.x + (size_t)blockIdx.x;
+    if (threadIdx.x == 0u) {
+        d_partial_m[p_idx] = m_cta;
+        d_partial_l[p_idx] = l_cta;
+    }
+    float *dst = d_partial_out + p_idx * head_dim;
+    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+            if (w_alpha[w] > 0.0f) acc += s_wout[(size_t)w * head_dim + d] * w_alpha[w];
+        }
+        dst[d] = acc;
+    }
+}
+
+extern "C" int xeno_cuda_attend_gqa_splitk_vec_f16(
+    const void *d_q_f16,
+    const void *d_k_codes,
+    const void *d_k_sm,
+    const void *d_k_esc_pos,
+    const void *d_k_esc_exp,
+    const void *d_k_esc_cnt,
+    const void *d_v_codes,
+    const void *d_v_sm,
+    const void *d_v_esc_pos,
+    const void *d_v_esc_exp,
+    const void *d_v_esc_cnt,
+    const void *d_k_c2e,
+    const void *d_v_c2e,
+    uint32_t B,
+    uint32_t Hq,
+    uint32_t Hkv,
+    uint32_t n_tokens_val,
+    const void *d_cur_seq,
+    uint32_t max_seq,
+    uint32_t head_dim,
+    uint32_t esc_cap,
+    uint32_t num_splits,
+    float scale,
+    void *d_partial_m,
+    void *d_partial_l,
+    void *d_partial_out,
+    void *d_out_f16,
+    void *stream_ptr
+) {
+    if (Hkv == 0u || (Hq % Hkv) != 0u) return -1;
+    if (head_dim != 64u && head_dim != 128u) return -3;
+
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    dim3 grid_sk(num_splits, B * Hq);
+    size_t smem_bytes = (size_t)(5u * head_dim) * sizeof(float);
+
+    if (head_dim == 64u) {
+        xeno_zipkv_attend_gqa_splitk_vec_kernel<2u><<<grid_sk, 128, smem_bytes, stream>>>(
+            (const __half *)d_q_f16,
+            (const uint8_t *)d_k_codes, (const uint8_t *)d_k_sm,
+            (const uint32_t *)d_k_esc_pos, (const uint8_t *)d_k_esc_exp, (const uint32_t *)d_k_esc_cnt,
+            (const uint8_t *)d_v_codes, (const uint8_t *)d_v_sm,
+            (const uint32_t *)d_v_esc_pos, (const uint8_t *)d_v_esc_exp, (const uint32_t *)d_v_esc_cnt,
+            (const uint8_t *)d_k_c2e, (const uint8_t *)d_v_c2e,
+            n_tokens_val, (const uint32_t *)d_cur_seq, max_seq,
+            Hq, Hkv, esc_cap, scale,
+            (float *)d_partial_m, (float *)d_partial_l, (float *)d_partial_out
+        );
+    } else {
+        xeno_zipkv_attend_gqa_splitk_vec_kernel<4u><<<grid_sk, 128, smem_bytes, stream>>>(
+            (const __half *)d_q_f16,
+            (const uint8_t *)d_k_codes, (const uint8_t *)d_k_sm,
+            (const uint32_t *)d_k_esc_pos, (const uint8_t *)d_k_esc_exp, (const uint32_t *)d_k_esc_cnt,
+            (const uint8_t *)d_v_codes, (const uint8_t *)d_v_sm,
+            (const uint32_t *)d_v_esc_pos, (const uint8_t *)d_v_esc_exp, (const uint32_t *)d_v_esc_cnt,
+            (const uint8_t *)d_k_c2e, (const uint8_t *)d_v_c2e,
+            n_tokens_val, (const uint32_t *)d_cur_seq, max_seq,
+            Hq, Hkv, esc_cap, scale,
+            (float *)d_partial_m, (float *)d_partial_l, (float *)d_partial_out
+        );
+    }
+    xeno_zipkv_attend_gqa_reduce_kernel<<<B * Hq, 128, 0, stream>>>(
+        (const float *)d_partial_m, (const float *)d_partial_l, (const float *)d_partial_out,
+        num_splits, head_dim, (__half *)d_out_f16
     );
     return (int)cudaGetLastError();
 }
