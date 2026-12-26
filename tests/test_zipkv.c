@@ -134,7 +134,7 @@ static int test_adacode_bf16(void) {
     double ratio = (double)(xeno_zipkv_packed_bytes(n, plan.k_bits) + n + esc * 5u) / (double)(n * 2u);
     printf("[AdaCode-tight] k=%u base=%u esc=%zu ratio=%.4f memcmp=0\n",
            plan.k_bits, plan.e_base, esc, ratio);
-    if (plan.k_bits != 2u || ratio >= 0.65) return 1;
+    if (plan.k_bits != 2u || esc != plan.escape_count || ratio >= 0.65) return 1;
 
     /* Random uniform exponents (stress escapes) */
     for (size_t i = 0u; i < n; ++i) {
@@ -144,8 +144,8 @@ static int test_adacode_bf16(void) {
     xeno_adacode_bf16_select_plan(in, n, &plan);
     if (xeno_adacode_bf16_encode(in, n, &plan, codes, sm, esc_pos, esc_exp, n, &esc) != 0) return 1;
     if (xeno_adacode_bf16_decode(codes, sm, esc_pos, esc_exp, esc, &plan, n, out) != 0) return 1;
-    if (memcmp(in, out, n * sizeof(uint16_t)) != 0) {
-        fprintf(stderr, "FAIL: AdaCode random memcmp mismatch\n");
+    if (memcmp(in, out, n * sizeof(uint16_t)) != 0 || esc != plan.escape_count) {
+        fprintf(stderr, "FAIL: AdaCode random memcmp/escape mismatch\n");
         return 1;
     }
     printf("[AdaCode-rand ] k=%u base=%u esc=%zu memcmp=0\n", plan.k_bits, plan.e_base, esc);
