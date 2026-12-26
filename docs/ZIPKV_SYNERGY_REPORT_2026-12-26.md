@@ -1,6 +1,6 @@
 # XENO ZipKV Synergy Report — SplitZip × AdaCode × ZipFusion (2026-12-26)
 
-**Status:** `[measured]` on CPU (Linux `x86_64`, GCC 13.3) **and** Tesla T4 (`sm_75`, CUDA v1+v2 + GQA bridge + E2E `Qwen2.5-0.5B-Instruct` vs PyTorch `2.14.1+cu130` FP16 SDPA; [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json), `sha256: 38ed45a6242814056b9ae36e13a13597d4dd6ac18702e1d3041bca3022b3f880`, `git_sha: 6cc4dee`); `GB10 sm_121` remains `unverified_no_gpu`.
+**Status:** `[measured]` on CPU (Linux `x86_64`, GCC 13.3) **and** Tesla T4 (`sm_75`, CUDA v1+v2 + Full-Stack v3 `Shared-GQA` + `Holder-KV` + `Vocab-Horizon` + `CUDAGraph` vs PyTorch `2.14.1+cu130` FP16 SDPA; [`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json), `sha256: ef392d1b0ab238a32e2f5dc2e250790cb1ace338d315ef2fb84aa889dd2a5650`, `git_sha: 03b1d9d`); `GB10 sm_121` remains `unverified_no_gpu`.
 **Claims Receipt:** [`docs/data/zipkv_synergy_claims.json`](data/zipkv_synergy_claims.json) (`receipt_sha256`: `45cbb8922f7cc65af45f6c68b75c05a5293f5dd88ddd585463fc0703308b1df2`).
 
 ## 1. De-duplication Against Already-Shipped Work on `main@6b5d6ee`
@@ -46,9 +46,9 @@ ALL XENO ZIPKV SYNERGY TESTS PASS
 | ZipSlab KV manager (`180` pages) | `180` compact / `0` full / `0` ext. frag / **`1.25×` capacity gain** | `[measured]` |
 | Fused Nibble-12b attention (`layer 0, head 0`) | `max_abs_err_vs_fp32 = 5e-09` | `[measured]` |
 | `GatedDeltaNet` CPU smoke (`Hk=2, Hv=4, Dk=64, Dv=64`) | `0.7748 ms/step`, finite | `[measured]` |
-| CUDA kernels v1+v2 + GQA bridge on Tesla T4 (`sm_75`, `6cc4dee`) | BF16 v1 `74.45 / 75.11 GB/s`, v2 `vec8` **`115.436 GB/s`** (`1.54×`), FP8 E5M2 `89.293 GB/s`, 4K d=128 v1 `4845.13 us` → v2 Split-K **`45.45 us`** (**`106.61×`**, `err = 5.588e-09`); E2E `Qwen2.5-0.5B-Instruct` **`1.039×–1.203×`** vs FP16 SDPA (`64/64` & `384/384` exact greedy match, `-132.1 / -258.1 MB` peak VRAM); micro `1.801×–2.603×` B=1, `0.352×–0.753×` batched/`Llama-8B-GQA` | **`verified_t4_sm75`** |
+| CUDA v1+v2 + Full-Stack v3 on Tesla T4 (`sm_75`, `03b1d9d`) | BF16 v2 `vec8` **`115.688 GB/s`** (`1.62×`), FP8 E5M2 `81.20 GB/s`, 4K d=128 Split-K **`45.36 us`** (**`112.19×`**, `err = 5.588e-09`); E2E `Qwen2.5-0.5B-Instruct` Graph **`105.96 / 89.55 / 76.89 / 311.06 tok/s`** (**`2.901× / 2.278× / 2.525× / 1.035×`** vs FP16 SDPA, `64/64` & `384/384` exact greedy match, `-120.5 to -1,171.6 MB` peak VRAM, `0` box viol.); VH 1-stage `0.725×` B=1 / `0.096×` B=8 (`1.6%–1.83%` prn) | **`verified_t4_sm75`** |
 
 ## 4. Honest Gaps Still Open (Hardware-Gated)
-- Shared-`Hkv` GQA CTA tiling + vectorized KV loads in `benchmarks/xeno_zipkv_cuda_bridge.cu` to close the `0.352×–0.753×` micro gap vs SDPA on batched/`Llama-8B-GQA`, and verify `GB10 sm_121` using `eval_gb10_receipt.py`.
+- Auto-gate `Vocab-Horizon` off when `pruned < 50%` (currently 1-stage L2 ball prunes `1.6%–1.83%`, adding `+0.52 ms` at `B=1` and `+13.05 ms` at `B=8` vs cuBLAS FP16 `lm_head`), or upgrade to 2-stage hot-coordinate pruning; tune `Holder-KV` cutoff on real skewed KV (`0.0%` pruned at `cutoff=20.0`); verify `GB10 sm_121` using `eval_gb10_receipt.py`.
 - Run `configs/xeno_frontier_qwen25_05b.yaml` on GPU with licensed large-scale SFT corpus and pinned external Ed25519 signing key.
 - End-to-end `LastKV` / `HKV-L4` / `GatedDeltaNet` quality evaluation (PPL/tok/s) on a real hybrid Qwen3.5 checkpoint on GPU.

@@ -21,12 +21,17 @@
  *        benchmarks/xeno_zipkv_cuda_bridge.cu -o /tmp/libxeno_zipkv_cuda.so
  *
  * STATUS:
- *   - Legacy v1/v2 bridge (xeno_cuda_append_bf16_heads,
- *     xeno_cuda_attend_gqa_splitk_f16): verified_t4_sm75
- *     (docs/data/t4_breakthrough_receipt_2026_12_26.json,
- *      sha256 38ed45a6242814056b9ae36e13a13597d4dd6ac18702e1d3041bca3022b3f880).
- *   - Full-Stack v3 additions (append_v2, shared_splitk, vocab_horizon):
- *     unverified_no_gpu (authored on CPU-only VM; run on Colab T4).
+ *   - Legacy v1/v2 bridge + Full-Stack v3 (append_v2, shared_splitk,
+ *     vocab_horizon): verified_t4_sm75 (Tesla T4, PyTorch 2.14.1+cu130,
+ *     git_sha 03b1d9d24e89654c701e1e850cd52754e642d13e,
+ *     docs/data/t4_breakthrough_receipt_2026_12_26.json,
+ *     sha256 ef392d1b0ab238a32e2f5dc2e250790cb1ace338d315ef2fb84aa889dd2a5650):
+ *     Qwen2.5-0.5B E2E Graph 105.96 / 89.55 / 76.89 / 311.06 tok/s
+ *     (2.901x / 2.278x / 2.525x / 1.035x vs FP16 SDPA, 64/64 & 384/384 exact
+ *     greedy match, -120.5 to -1171.6 MB peak VRAM, 0 box violations,
+ *     0 escape overflows). Honest bottlenecks: 1-stage L2-ball VH prunes
+ *     1.6-1.83% (0.725x B=1, 0.096x B=8 vs cuBLAS FP16 lm_head); Holder
+ *     cutoff=20 prunes 0.0%.
  *
  * SPDX-License-Identifier: MIT
  */
