@@ -8,11 +8,13 @@ on:
       - 'core/xeno_hkv_l4.h'
       - 'core/xeno_lastkv.h'
       - 'core/xeno_deltanet.h'
+      - 'core/xeno_zipkv.h'
       - 'core/xeno_ds41_jewels.h'
       - 'core/xeno_loop_engine.h'
       - 'tests/test_hkv_l4.c'
       - 'tests/test_lastkv.c'
       - 'tests/test_deltanet.c'
+      - 'tests/test_zipkv.c'
       - 'tests/test_ds41_jewels.c'
       - 'tests/test_loop_engine.c'
       - '.github/workflows/ftlc-cross-check.yml'
@@ -21,11 +23,13 @@ on:
       - 'core/xeno_hkv_l4.h'
       - 'core/xeno_lastkv.h'
       - 'core/xeno_deltanet.h'
+      - 'core/xeno_zipkv.h'
       - 'core/xeno_ds41_jewels.h'
       - 'core/xeno_loop_engine.h'
       - 'tests/test_hkv_l4.c'
       - 'tests/test_lastkv.c'
       - 'tests/test_deltanet.c'
+      - 'tests/test_zipkv.c'
       - 'tests/test_ds41_jewels.c'
       - 'tests/test_loop_engine.c'
       - '.github/workflows/ftlc-cross-check.yml'
@@ -53,7 +57,7 @@ jobs:
           echo "### FTLC 0.4.23 Cross-Check" >> "$GITHUB_STEP_SUMMARY"
           echo "| Test | Compile (ms) | Status |" >> "$GITHUB_STEP_SUMMARY"
           echo "| :--- | ---: | :--- |" >> "$GITHUB_STEP_SUMMARY"
-          for t in test_lastkv test_hkv_l4 test_deltanet test_ds41_jewels test_loop_engine; do
+          for t in test_lastkv test_hkv_l4 test_deltanet test_zipkv test_ds41_jewels test_loop_engine; do
             t0=$(date +%s%3N)
             /tmp/ftlc/ftlc-x64-linux -O3 -std=c99 -DNDEBUG -Wall -Wextra -Werror \
               -Icore "tests/${t}.c" -o "/tmp/ftlc/${t}" -lm

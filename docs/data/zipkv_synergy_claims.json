@@ -1,0 +1,68 @@
+{
+  "adacode_bf16": {
+    "bytes_saved_pct": 24.89,
+    "compressed_bytes": 1124855,
+    "k_bits_distribution": {
+      "k4": 60
+    },
+    "memcmp_exact": true,
+    "ratio": 0.751105
+  },
+  "deltanet_cpu_smoke": {
+    "dims": {
+      "Dk": 64,
+      "Dv": 64,
+      "Hk": 2,
+      "Hv": 4,
+      "L_conv": 4
+    },
+    "finite": true,
+    "step_ms": 0.7748
+  },
+  "fused_nibble12_attention": {
+    "head": 0,
+    "layer": 0,
+    "max_abs_err_vs_fp32": 5e-09,
+    "tokens": 65
+  },
+  "git_sha": "6b5d6ee",
+  "hardware": {
+    "arch": "x86_64",
+    "cpus": 4,
+    "gpu_runtime": "unverified_no_gpu",
+    "platform": "Linux-6.18.65-x86_64-with-glibc2.39"
+  },
+  "lastkv_config": {
+    "head_dim": 64,
+    "num_kv_heads": 3,
+    "num_layers": 30
+  },
+  "model": {
+    "head_dim": 64,
+    "layers": 30,
+    "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "n_kv_heads": 3,
+    "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+    "seq_len": 65,
+    "total_kv_bf16_bytes": 1497600
+  },
+  "receipt_sha256": "45cbb8922f7cc65af45f6c68b75c05a5293f5dd88ddd585463fc0703308b1df2",
+  "schema": "xeno-zipkv-synergy-claims/v1",
+  "splitzip_bf16": {
+    "bytes_saved_pct": 24.82,
+    "compressed_bytes": 1125830,
+    "cpu_decode_gbs": 0.443,
+    "cpu_encode_gbs": 0.277,
+    "escape_count": 526,
+    "memcmp_exact": true,
+    "ratio": 0.751756
+  },
+  "zipslab_kv_manager": {
+    "borrowed_slabs": 0,
+    "capacity_gain": 1.25,
+    "compact_pages": 180,
+    "external_frag_bytes": 0,
+    "full_pages": 0,
+    "live_pages": 180
+  }
+}

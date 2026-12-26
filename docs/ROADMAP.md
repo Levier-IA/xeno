@@ -53,12 +53,19 @@ Current release: `0.9.1` (`CHANGELOG.md`, `pyproject.toml`).
 
 - **CPU lossless compressors (`zstd`, `lzma`, `zlib`, `bz2`)** - **[measured]** Benchmarked on CPU against XENO-2765-C and XENO-CPU v6 (`66.22 %` vs `lzma` / `bz2`, `375×–673×` faster decode).
 - **LLM inference runtimes (`llama.cpp` / GGUF, `bitnet.cpp`, `vLLM`, `SGLang`, `ExLlamaV3`)** - **[not measured]** No head-to-head compression ratio or end-to-end token throughput comparison has been run against GGUF quantization or `bitnet.cpp` (XENO is lossless `BF16`, whereas GGUF/BitNet are lossy). What exists is a `llama.cpp` prefill parity check (`96.9 %`, `README.md`).
-- **Non-T4 GPUs (`Ampere`, `Hopper`, `Ada`)** - **[not measured]** CUDA kernels are validated on Tesla T4 (`sm_75`) only.
+- **Non-T4 GPUs (`Ampere`, `Hopper`, `Ada`, `GB10 sm_121`)** - **[not measured]** CUDA kernels are validated on Tesla T4 (`sm_75`) only.
+
+### P4 - Recent Synergy Additions (Dec 2026)
+
+- **ZipKV (`SplitZip` BF16/FP8 + `AdaCode` BF16 + `ZipSlab` + fused Nibble-12b attention)** - **[measured]** CPU C99/ASan/CTest/FTLC-wired (`core/xeno_zipkv.h`, `xeno_py/xeno_py/zipkv.py`, `docs/data/zipkv_synergy_claims.json`): on real `SmolLM2-135M-Instruct` BF16 KV, SplitZip `0.751756` (`24.82%` saved, `memcmp == 0`), AdaCode `0.751105` (`24.89%` saved, `memcmp == 0`), ZipSlab `1.25×` capacity gain (`0` ext. frag), fused attention `max_abs_err = 5e-09`. CUDA path (`core/cuda/xeno_zipkv_cuda.cu`) is **[built]** (`unverified_no_gpu`).
+- **GatedDeltaNet, LastKV & HKV-L4 (`core/xeno_{deltanet,lastkv,hkv_l4}.h`)** - **[built]** Verified on CPU unit suites + `FTLC 0.4.23` cross-check CI; full real-model GPU end-to-end PPL/tok/s is **[not measured]**.
+- **Superspear certified primitives & GB10 receipt gate (PR #104)** - **[measured]** `core/xeno_spear_certified.h` (`0` false negatives B&B filter, `0` mismatch learned CDF index), `recipes/fitq2-dgx-spark/eval_gb10_receipt.py` CPU-verified.
+- **XENO-FRONTIER v0.2 (PR #103)** - **[measured]** Pipeline smoke-verified on CPU (`SmolLM2-135M-Instruct`, `XV7A-v2-packed` ratio `0.712229` bit-exact, Ed25519 receipts); no frontier model trained (**[not measured]** at scale).
 
 ---
 
 ## Known limits
 
 - `x86_64` AVX2/AVX-512 is the optimized path; `arm64` uses a bit-exact C99 scalar fallback (NEON is not implemented).
-- CUDA kernels are validated on `sm_75` (Tesla T4), not on newer architectures.
+- CUDA kernels are validated on `sm_75` (Tesla T4), not on newer architectures (`core/cuda/xeno_zipkv_cuda.cu` is `unverified_no_gpu`).
 - Open hardware-blocked issues: `#10` (Windows ProjFS requires admin + `projectedfslib.h`) and `#11` (WGSL Top7 GEMV on a real WebGPU device).
