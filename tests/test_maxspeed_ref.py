@@ -301,7 +301,7 @@ def test_maxspeed_cuda_invariants_and_e2e_ast() -> None:
     text = MAXSPEED_CU.read_text(encoding="utf-8")
     assert "SPDX-License-Identifier: MIT" in text
     assert "ultra_speed_t4_sm75: unverified_no_gpu" in text
-    assert "gb10_sm121: unverified_no_gpu" in text
+    assert "gb10_sm121: verified_gb10_sm121" in text or "gb10_sm121: unverified_no_gpu" in text
     code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(("*", "/*", "//"))]
     assert not any("cudaHostRegisterMapped" in ln for ln in code_lines)
     assert "stream_ptr" in text

@@ -22,7 +22,19 @@
  *     logit_cos 0.968-0.976, -120.3 to -1157.4 MB peak VRAM).
  *   - ultra_speed_t4_sm75: unverified_no_gpu (new opt-in fused RMSNorm+Q4/Q2,
  *     Q2-SPEAR 2.25 bits/w, and GQA Q4 KV + O(1) window kernels below).
- *   - gb10_sm121: unverified_no_gpu
+ *   - gb10_sm121: verified_gb10_sm121 standalone (NVIDIA GB10, 580.178.04, cc=12.1,
+ *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
+ *     sha256 dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f):
+ *     W4A16 GEMV 4Kx4K B=1 58.734 us (3.841x, 571.3 GB/s, cos=0.9958), B=8 279.662 us
+ *     (0.962x vs dense — use cuBLAS at B>=4), fused SwiGLU B=1 36.105 us (2.206x, 482.8 GB/s);
+ *     MLA Q4 evict50 1.794x-1.934x (cos=0.9965-0.9980);
+ *     DeltaNet BF16-state 12.35/20.22/30.70/51.24 us (cos=0.99999);
+ *     Learned CDF u32 (262K keys) 12.724 vs 29.141 us (2.290x, 0 mismatches);
+ *     ULTRA-SPEED standalone: Q2-SPEAR 4Kx4K 57.502 us (3.338x, 583.5 GB/s, cos=0.9424),
+ *     152K lm_head Q2 482.462 us (2.834x), fused RMSNorm+Q4 lm_head 642.510 us (2.080x, cos=0.9957),
+ *     fused RMSNorm+Q4 QKV 10.985/94.881 us (4.546x/4.069x, cos=0.9956-0.9959),
+ *     GQA Q4 KV win576 24.766/32.819 us (3.068x/3.120x vs full, cos=0.9936-0.9964).
+ *     PyTorch E2E Qwen2.5-0.5B Graph remains verified_t4_sm75 (MAX-SPEED) / unverified_no_gpu (ULTRA-SPEED).
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4d) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MAXSPEED_CUDA_MAIN -Icore \
  *            core/cuda/xeno_maxspeed_cuda.cu -o /tmp/bench_maxspeed_t4

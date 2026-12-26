@@ -14,7 +14,12 @@
  *     K=8 81.985 us (2.992x, 409.3 GB/s), K=16 119.719 us (3.667x, 560.6 GB/s);
  *     max_abs_err_out <= 3.129e-07, max_abs_err_state <= 1.211e-08,
  *     state_xor_rc == 0, state_xor_diffs == 0.
- *   - gb10_sm121: unverified_no_gpu
+ *   - gb10_sm121: verified_gb10_sm121 (NVIDIA GB10, 580.178.04, cc=12.1,
+ *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
+ *     sha256 dd9904a93ea2e483b37acf4ee821e7d88200b5e572780e727386d8c04653bb6f):
+ *     K=1 14.330 us (1.001x, 292.7 GB/s), K=4 22.546 us (2.546x, 744.1 GB/s),
+ *     K=8 34.836 us (3.292x, 963.2 GB/s), K=16 57.183 us (4.021x, 1173.6 GB/s);
+ *     err_out <= 3.576e-07, err_state <= 1.118e-08, state_xor_rc == 0, state_xor_diffs == 0.
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_DN_CUDA_MAIN -Icore \
  *            core/cuda/xeno_deltanet_cuda.cu -o /tmp/bench_deltanet_t4

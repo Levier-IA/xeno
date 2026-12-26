@@ -17,7 +17,14 @@
  *     (Hq=32, T=16K) 12879.462 vs 13016.437 us (1.0106x),
  *     (Hq=128, T=4K) 12626.968 vs 12820.785 us (1.0153x);
  *     isotropic holder_cutoff=14.0 prunes 0.0%.
- *   - gb10_sm121: unverified_no_gpu
+ *   - gb10_sm121: verified_gb10_sm121 (NVIDIA GB10, 580.178.04, cc=12.1,
+ *     receipt docs/data/gb10_breakthrough_receipt_2026_12_26.json,
+ *     sha256 dd9904a93ea2e483b37acf4ee821e7d88200b5e5727386d8c04653bb6f):
+ *     memcmp_zero == true, esc_overflow == false, box_violations == 0,
+ *     max_abs_err_exact == 0.0, max_abs_err_bnb == 0.0; vs dense BF16 G_TILE=8:
+ *     (Hq=32, T=4K) 678.510 vs 692.235 us (1.020x),
+ *     (Hq=32, T=16K) 2223.379 vs 2177.107 us (0.979x),
+ *     (Hq=128, T=4K) 3101.024 vs 3181.290 us (1.026x).
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MLA_CUDA_MAIN -Icore/cuda \
  *            core/cuda/xeno_mla_zipkv_cuda.cu -o /tmp/bench_mla_zipkv_t4
