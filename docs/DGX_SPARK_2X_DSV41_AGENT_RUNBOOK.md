@@ -1,12 +1,13 @@
 # Runbook Agent — 2× DGX Spark GB10 (`sm_121`) · DeepSeek-V4.1-Flash-1214 (`TP=2`)
 
-Date : `2026-12-26` · Licence : `MIT` · Repos : `bahira/xeno` (`main >= e275fc5`) & `bahira/TensorFold` (`v1.4.10`, `f9c6254e`, Zig `0.17.0`)
+Date : `2026-12-26` · Licence : `MIT` · Repos : `bahira/xeno` (`main >= 8366a54`), `bahira/xeno-osfs` (`main >= 444fd17`, CI vert : `CUDA Compile` `52019291850`, `XENO-OS CI` `52019291890`) & `bahira/TensorFold` (`v1.4.10`, `f9c6254e`, Zig `0.17.0`)
 
 > **Objectif :** Fournir à l'agent exécutant directement sur le cluster **2× NVIDIA DGX Spark GB10 (`sm_121`)** une séquence strictement vérifiable, sans ambiguïté et réversible pour :
-> 1. Certifier **`Q2-H8-HADAMARD`** (`core/cuda/xeno_e8_cuda.cu`, actuellement **`q2_h8_cuda_sm121: unverified_no_gpu`**) en standalone.
-> 2. Détecter le format exact du checkpoint **`DeepSeek-V4.1-Flash-1214`** (`release_fp8` vs `EXL3`) et capturer la baseline `TP=2`.
-> 3. Intégrer en **opt-in (`TF_DSV41_XENO_*=0` par défaut)** uniquement les noyaux XENO pertinents dans `bahira/TensorFold` (`v1.4.10`, `f9c6254e`), sans toucher aux experts natifs MXFP4/EXL3.
-> 4. Valider A/B, archiver les receipts SHA-256 et ouvrir des PR propres.
+> 1. **Phase 1A** : certifier **`Q2-H8-HADAMARD`** (`bahira/xeno/core/cuda/xeno_e8_cuda.cu`, actuellement **`q2_h8_cuda_sm121: unverified_no_gpu`**) en standalone.
+> 2. **Phase 1B** : certifier **`XVM v6` CUDA `zero_copy = 0`** (`bahira/xeno-osfs/cuda/xvm_v6_dgx_spark.cu` : `XBT1`/`TCQ8`/`Q4-SPEAR` v2/`Q2-H8`) + **`tests/osfs_lazy_test.sh`** (`30/30` sur `aarch64` avec **`O_TMPFILE` `XENO_OS_BACKING_DIR`** & **`XENO_OS_HOTSET=3` `SPEAR-SAR`**).
+> 3. **Phase 2** : détecter le format exact du checkpoint **`DeepSeek-V4.1-Flash-1214`** (`release_fp8` vs `EXL3`) et capturer la baseline `TP=2`.
+> 4. **Phase 3** : intégrer en **opt-in (`TF_DSV41_XENO_*=0` par défaut)** uniquement les noyaux XENO pertinents dans `bahira/TensorFold` (`v1.4.10`, `f9c6254e`), sans toucher aux experts natifs MXFP4/EXL3.
+> 5. **Phase 4** : valider A/B, archiver les receipts SHA-256 et ouvrir des PR propres.
 
 ---
 
@@ -21,7 +22,9 @@ Date : `2026-12-26` · Licence : `MIT` · Repos : `bahira/xeno` (`main >= e275fc
   - `Single-RMSNorm + Q4 lm_head (b1_q4_us)` : **`304.669 us`** (**`4.650×`**, **`893.66 GB/s`** eff. FP16, `cos=0.995696`)
   - `Q2-SPEAR GEMV 4K×4K / 152K×896` : `24.301 / 197.584 us` (**`7.888× / 6.819×`**, **`1,380.80 / 1,377.99 GB/s`**)
   - `CSA2 448+64 Q4-SPEAR (368 B/tok)` : **`-37.0%`** KV UMA (`0.63014×` vs `584 B/tok`), **`+6.1%–7.2%`** (`1.072×` sparse `Hq=128, T=16K`), `cos=0.9949–0.9969`
-  - `Q2-H8-HADAMARD` (`core/cuda/xeno_e8_cuda.cu`) : **`q2_h8_cuda_sm121: unverified_no_gpu`** — diagnostic Phase 1 archivé ([`docs/data/gb10_e8_cuda_receipt_2026_12_26.json`](data/gb10_e8_cuda_receipt_2026_12_26.json), `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f` : hors-L2 GO, `SwiGLU 4864×896` L2-warm `0.753×` `NO-GO` → Phase 3 utilise `Q4-SPEAR` certifié)
+  - `Q2-H8-HADAMARD` (`bahira/xeno/core/cuda/xeno_e8_cuda.cu`) : **`q2_h8_cuda_sm121: unverified_no_gpu`** — diagnostic **Phase 1A** archivé ([`docs/data/gb10_e8_cuda_receipt_2026_12_26.json`](data/gb10_e8_cuda_receipt_2026_12_26.json), `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f` : hors-L2 GO, `SwiGLU 4864×896` L2-warm `0.753×` `NO-GO` → Phase 3 utilise `Q4-SPEAR` certifié)
+  - `XVM v6` CUDA `zero_copy = 0` (`bahira/xeno-osfs/cuda/xvm_v6_dgx_spark.cu` : `XBT1`/`TCQ8`/`Q4-SPEAR` v2/`Q2-H8`, `0` `cudaMallocManaged`) : **`unverified_no_gpu`** (à certifier en **Phase 1B** ; CI `nvcc` multi-arch `52019291850` `success`, `XENO-OS CI` `52019291890` `success` incl. `linux-arm64`)
+  - `XVM v3` VFS (`libxenofs.c`, **12/12 MD5 parity** `xeno <-> xeno-osfs`) : **`XENO_OS_BACKING_DIR=/path` (`O_TMPFILE`)** + **`XENO_OS_HOTSET=3` (`SPEAR-SAR` sans `pow()` + pin unité 0)** prêts pour tout staging/cold-boot CPU hors hot-path GPU (**jamais** `LD_PRELOAD=libxenofs.so` sur le décodage GPU token-par-token).
 
 ### Dimensions `DeepSeek-V4.1-Flash` vérifiées (`bahira/TensorFold/zig/src/families/deepseek_v41/config.zig`)
 - `vocab = 129280` (`64640` par Spark à `TP=2`)
@@ -30,7 +33,7 @@ Date : `2026-12-26` · Licence : `MIT` · Repos : `bahira/xeno` (`main >= e275fc
 - Invariants d'alignement : `hidden % 128 == 0`, `vocab % 128 == 0`, `expert_width % 128 == 0`
 
 ### Règles de sécurité bloquantes (Stop si violées)
-1. **UMA / Mémoire (`zero_copy = 0`)** : `cudaMalloc` borné uniquement. **JAMAIS** `cudaHostRegisterMapped`.
+1. **UMA / Mémoire (`zero_copy = 0`)** : `cudaMalloc` borné uniquement. **JAMAIS** `cudaHostRegisterMapped` ni `cudaMallocManaged`.
 2. **Fenêtre idle** : exécuter les benchmarks standalone (`< 64 MiB` staging) uniquement lorsque `util=0%` et `inflight=0`, sans perturber les services actifs. Relever `MemAvailable` et `Shmem` avant/après (`Shmem` delta attendu : `0.00 MiB` sur standalone).
 3. **Conformité `TensorFold/AGENTS.md`** :
    - **NE PAS** exécuter `npm install -g github:ashhart/ATC`.
@@ -50,14 +53,16 @@ zig version  # attendu: 0.17.0 pour TensorFold v1.4.10
 
 ---
 
-## 1. Phase 1 — Certifier `Q2-H8-HADAMARD` (`core/cuda/xeno_e8_cuda.cu`) sur GB10 (`sm_121`)
+## 1. Phase 1 — Certifications standalone GB10 (`sm_121`)
+
+### 1A. Certifier `Q2-H8-HADAMARD` (`bahira/xeno/core/cuda/xeno_e8_cuda.cu`)
 
 Exécuter sur **Spark 0** (en fenêtre idle) :
 
 ```bash
 cd <path-to-xeno>
 git fetch origin && git checkout main && git pull --ff-only origin main
-git rev-parse --short HEAD  # doit être >= e275fc5
+git rev-parse --short HEAD  # doit être >= 8366a54
 
 BEFORE_SHMEM=$(awk '/^Shmem:/ {print $2}' /proc/meminfo)
 make -C core/cuda ARCH=sm_121 libxeno_e8_cuda.so bench_e8_cuda
@@ -67,7 +72,7 @@ echo "shmem_delta_kib=$((AFTER_SHMEM - BEFORE_SHMEM))"
 sha256sum /tmp/gb10_e8_cuda.json
 ```
 
-### Gates d'acceptation Phase 1
+### Gates d'acceptation Phase 1A
 Vérifier les 4 blocs JSON produits par `./core/cuda/bench_e8_cuda` :
 - `rmsnorm_fwht64` (`K`, `us`, `max_abs_err`),
 - `q2_h8_gemv_4096x4096` (`dist ∈ {"gaussian", "student_t3", "outlier_cols_1pct_10x"}`, `dense_us`, `h8_us`, `speedup_x`, `eff_fp16_bw_gbs`, `q2_spear_sqnr_db`, `h8_sqnr_db`, `q2_spear_cos`, `h8_cos`, `gpu_vs_cpu_max_err`),
@@ -82,7 +87,7 @@ Seuils :
   - `outlier_cols_1pct_10x` : `h8_sqnr_db >= q2_spear_sqnr_db + 4.0` dB et `h8_cos >= 0.965`.
 - Performance : `speedup_x >= 3.0` sur `q2_h8_gemv_4096x4096` et `q2_h8_swiglu_4864x896`, et `eff_fp16_bw_gbs >= 500` sur `q2_h8_lmhead_151936x896` (valide `K=896 = 14×64`, non-puissance de 2).
 
-### Promotion (uniquement si tous les gates PASS)
+### Promotion Phase 1A (uniquement si tous les gates PASS)
 1. Archiver `/tmp/gb10_e8_cuda.json` dans `bahira/xeno/docs/data/gb10_e8_cuda_receipt_YYYY_MM_DD.json` (avec son `sha256sum`). *(Si tu étends `docs/data/gb10_breakthrough_receipt_2026_12_26.json`, vérifier que `eval_gb10_receipt.py` passe toujours avec `FAIL=0`.)*
 2. Sur une branche PR `bahira/xeno` (`feat/gb10-certify-e8-cuda`), passer `q2_h8_cuda_sm121` de `unverified_no_gpu` à `verified_gb10_sm121` dans :
    - `core/cuda/xeno_e8_cuda.cu`
@@ -98,6 +103,31 @@ Seuils :
 *(Si un gate échoue, laisser `q2_h8_cuda_sm121: unverified_no_gpu`, consigner le JSON brut dans la réponse, et n'utiliser que `Q4-SPEAR` déjà certifié en Phase 3.)*
 
 > **Résultat Phase 1 GB10 (`2026-12-26`, `docs/data/gb10_e8_cuda_receipt_2026_12_26.json`, `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f`)** : hors-L2 **GO** (`4K×4K` **`30.67 us` / `3.30×–3.58×` / `1,094 GB/s`**, `lm_head 152K×896` **`270.61 us` / `1,006.1 GB/s`**, `EQ` outlier **`cos=0.9703`**, `rel_err = 0.00037–0.00040 <= 1` ULP FP16), **`SwiGLU 4864×896` L2-warm `NO-GO`** (`22.45` vs `16.90 us`, **`0.753×`** vs `24 MiB` L2) → `q2_h8_cuda_sm121: unverified_no_gpu` conservé, Phase 3 reste sur **`Q4-SPEAR`** certifié.
+
+---
+
+### 1B. Certifier `bahira/xeno-osfs` (`XVM v6 zero_copy=0` + `O_TMPFILE` / `SPEAR-SAR`)
+
+Exécuter sur **Spark 0** (en fenêtre idle) :
+
+```bash
+cd <path-to-xeno-osfs>
+git fetch origin && git checkout main && git pull --ff-only origin main
+git rev-parse --short HEAD  # doit être >= 444fd17
+
+BEFORE_SHMEM=$(awk '/^Shmem:/ {print $2}' /proc/meminfo)
+PATH=/usr/local/cuda-13.0/bin:$PATH bash cuda/dgx_spark_bench.sh | tee /tmp/gb10_xvm_v6.log
+AFTER_SHMEM=$(awk '/^Shmem:/ {print $2}' /proc/meminfo)
+echo "shmem_delta_kib=$((AFTER_SHMEM - BEFORE_SHMEM))"
+bash tests/osfs_lazy_test.sh | tee /tmp/gb10_osfs_lazy.log
+sha256sum /tmp/gb10_xvm_v6.log /tmp/gb10_osfs_lazy.log
+```
+
+### Gates d'acceptation Phase 1B
+- `zero_copy=0` affiché en bannière, `shmem_delta_kib == 0`, `XVM-V6-DGX-SPARK: ALL CHECKS PASS`.
+- Parité `1024×1024` : `Q4-SPEAR cos > 0.99`, `Q2-H8 cos > 0.95`, `B4` Lazarus (`3/3` healed, 5 B rejected), `B6` Freivalds (`EXACT`), `B9` Lean 4 Bernstein (`GPU==CPU`).
+- `tests/osfs_lazy_test.sh` sur `aarch64` : **`BILAN LAZY : 30 ✅ / 0 ❌`** (valide `O_TMPFILE` `XENO_OS_BACKING_DIR` et `SPEAR-SAR` `XENO_OS_HOTSET=3`).
+- Promotion (PR `bahira/xeno-osfs`) : consigner les `eff-GB/s` `Q4-SPEAR` & `Q2-H8` mesurés sur `1024²` / `4096²` / `8192²` dans `bahira/xeno-osfs/README.md` et retirer la mention `unverified_no_gpu` pour `cuda/xvm_v6_dgx_spark.cu`.
 
 ---
 
@@ -228,7 +258,9 @@ Capturer la baseline intacte (`TF_DSV41_WIN_PROF=1`, `temperature=0`, `seed=42`,
 | Experts & projections `EXL3` (`exl3_block/*.cu`, `names.zig:43-67, 235`) | Déjà quantifiés `EXL3` sur checkpoint Path B | **DO NOT TOUCH** |
 | `SplitZip-FP8 E4M3` sans perte sur CSA2 `448+64` | `3.26%` escapes → `601 B/tok` (`1.02908×` taille, `0.36×–0.97×` perf) | **NO-GO** |
 | Pruning `Vocab-Horizon` Cauchy-Schwarz weight-only sur `lm_head` dense | `0%` élagué (`omega-inference` M34) ; `1.6%` T4 (`0.744×`) | **NO-GO** |
-| `cudaHostRegisterMapped` (zero-copy UMA) | Risque OOM/instabilité DGX Spark GB10 | **INTERDIT** |
+| `cudaHostRegisterMapped` / `cudaMallocManaged` (zero-copy UMA) | Risque OOM/instabilité DGX Spark GB10 | **INTERDIT** |
+| `LD_PRELOAD=libxenofs.so` (`XVM v3`) sur décodage GPU chaud `dsv41-serve` | `50.6–66.3 µs/op` par page-fault CPU (réserver au cold-boot / CPU / `llama.cpp`) | **NO-GO hot-path GPU** |
+| `TCQ8` (`XVM v6`, `432.9 eff-GB/s`) comme drop-in `EXL3` | `0.33×–0.83×` vs `EXL3` (`NO-GO` ; réserver au stockage compact/archivable `XVM v6`) | **NO-GO drop-in EXL3** |
 | `npm install -g github:ashhart/ATC` ou `atc claim/start` public | `TensorFold/AGENTS.md` (opt-in humain requis) | **INTERDIT** |
 
 ---
@@ -241,7 +273,7 @@ Capturer la baseline intacte (`TF_DSV41_WIN_PROF=1`, `temperature=0`, `seed=42`,
 3. `TF_DSV41_XENO_CSA2_Q4=1` *(Path A & B)*
 4. `TF_DSV41_XENO_HEAD_Q4=1 TF_DSV41_XENO_CSA2_Q4=1` *(Path A)*
 5. `TF_DSV41_XENO_HEAD_Q4=1 TF_DSV41_XENO_SHARED_Q4=1 TF_DSV41_XENO_CSA2_Q4=1` *(Path A)*
-6. *(Option si Phase 1 PASS)* `TF_DSV41_XENO_HEAD_Q2H8=1` *(Path A)*
+6. *(Option si Phase 1A PASS)* `TF_DSV41_XENO_HEAD_Q2H8=1` *(Path A)*
 
 ### Gates GO/NO-GO par configuration
 | Critère | Seuil GO |
@@ -258,10 +290,12 @@ Capturer la baseline intacte (`TF_DSV41_WIN_PROF=1`, `temperature=0`, `seed=42`,
   "date": "YYYY-MM-DD",
   "hardware": "2x NVIDIA DGX Spark GB10 sm_121",
   "xeno_git_sha": "<sha>",
+  "xeno_osfs_git_sha": "<sha>",
   "tensorfold_git_sha": "<sha>",
   "checkpoint_format": "release_fp8 | exl3",
   "zero_copy": 0,
-  "phase1_e8_cuda": { "status": "PASS | FAIL | SKIPPED", "sha256": "<sha256>" },
+  "phase1a_e8_cuda": { "status": "PASS | FAIL | SKIPPED", "sha256": "<sha256>" },
+  "phase1b_xvm_v6_osfs": { "status": "PASS | FAIL | SKIPPED", "sha256": "<sha256>", "osfs_lazy_pass": "30/30" },
   "runs": [
     {
       "config": "HEAD_Q4=1,CSA2_Q4=1",
@@ -298,16 +332,18 @@ Tu es sur le cluster 2x NVIDIA DGX Spark GB10 (sm_121).
 Lis et exécute dans l'ordre strict : bahira/xeno/docs/DGX_SPARK_2X_DSV41_AGENT_RUNBOOK.md.
 
 Contraintes dures :
-- zero_copy = 0 (cudaMalloc borné uniquement, JAMAIS cudaHostRegisterMapped).
-- Fenêtre idle (util=0%/inflight=0) pour Phase 1 (<64 MiB). Relever MemAvailable/Shmem avant/après.
+- zero_copy = 0 (cudaMalloc borné uniquement, JAMAIS cudaHostRegisterMapped ni cudaMallocManaged).
+- Fenêtre idle (util=0%/inflight=0) pour Phases 1A/1B (<64 MiB). Relever MemAvailable/Shmem avant/après.
 - TensorFold/AGENTS.md : N'INSTALLE PAS ATC, aucun check-in public (passe --local si déjà présent).
 - Ne touche PAS aux experts MXFP4 (release_experts.cu) ni EXL3 (exl3_block/*.cu).
+- JAMAIS LD_PRELOAD=libxenofs.so sur le décodage GPU chaud dsv41-serve (50.6–66.3 us/op par page-fault).
 - Tous les nouveaux chemins doivent être opt-in (TF_DSV41_XENO_*=0 par défaut) et bit-identiques à f9c6254e quand =0.
 - Aucun git push --force, aucun .so/binaire committé.
 
 Exécute :
-1. Phase 1 : make -C core/cuda ARCH=sm_121 libxeno_e8_cuda.so bench_e8_cuda && ./core/cuda/bench_e8_cuda | tee /tmp/gb10_e8_cuda.json
-2. Phase 2 : détecte release_fp8 vs EXL3 sur DeepSeek-V4.1-Flash-1214 et capture la baseline TP=2 (TF_DSV41_WIN_PROF=1).
-3. Phase 3 : branche Path A (3A -> 3B -> 3C) ou Path B (3C uniquement).
-4. Phase 4 : valide la matrice A/B, produis /tmp/dsv41_tp2_xeno_receipt.json + sha256sum, et rapporte GO/NO-GO honnête.
+1. Phase 1A (bahira/xeno >= 8366a54) : make -C core/cuda ARCH=sm_121 libxeno_e8_cuda.so bench_e8_cuda && ./core/cuda/bench_e8_cuda | tee /tmp/gb10_e8_cuda.json (+ sha256sum).
+2. Phase 1B (bahira/xeno-osfs >= 444fd17) : PATH=/usr/local/cuda-13.0/bin:$PATH bash cuda/dgx_spark_bench.sh | tee /tmp/gb10_xvm_v6.log && bash tests/osfs_lazy_test.sh | tee /tmp/gb10_osfs_lazy.log (attendu: zero_copy=0, ALL CHECKS PASS, 30/30 O_TMPFILE/SPEAR-SAR, + sha256sum).
+3. Phase 2 : détecte release_fp8 vs EXL3 sur DeepSeek-V4.1-Flash-1214 et capture la baseline TP=2 (TF_DSV41_WIN_PROF=1, /tmp/dsv41_tp2_baseline.json).
+4. Phase 3 : branche Path A (3A -> 3B -> 3C) ou Path B (3C uniquement).
+5. Phase 4 : valide la matrice A/B, produis /tmp/dsv41_tp2_xeno_receipt.json + sha256sum, et rapporte GO/NO-GO honnête.
 ```
