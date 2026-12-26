@@ -445,6 +445,18 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
         slab.reset_and_prefill(k, v)
         torch.cuda.synchronize()
 
+        # Verify GPU page-box soundness (k_lo <= K_bf16 <= k_hi) and zero escape overflow.
+        k_bf16_f = k.to(torch.bfloat16).float().view(B * Hkv, T // PAGE_SIZE, PAGE_SIZE, D)
+        k_min_ref = k_bf16_f.min(dim=2).values
+        k_max_ref = k_bf16_f.max(dim=2).values
+        lo_viol = int((slab.k_lo[:, : T // PAGE_SIZE, :] > k_min_ref).sum().item())
+        hi_viol = int((slab.k_hi[:, : T // PAGE_SIZE, :] < k_max_ref).sum().item())
+        box_viol = lo_viol + hi_viol
+        esc_overflow = bool(
+            int(slab.k_ec.max().item()) >= slab.esc_cap
+            or int(slab.v_ec.max().item()) >= slab.esc_cap
+        )
+
         ref = _sdpa_gqa(q, k.to(torch.bfloat16).to(torch.float16), v.to(torch.bfloat16).to(torch.float16), scale, sdpa_has_gqa)
         got_full = slab.attend_shared(q, scale, holder_cutoff=0.0).clone()
         pruned_cnt.zero_()
@@ -499,6 +511,8 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
             "shared_speedup_vs_sdpa_x": round(sdpa_us / shared_us, 3),
             "holder_speedup_vs_sdpa_x": round(sdpa_us / holder_us, 3),
             "holder_pruned_pct": pruned_pct,
+            "box_violations": box_viol,
+            "esc_overflow": esc_overflow,
             "kv_ratio": round(used_bytes / raw_bytes, 4),
             "max_abs_err_shared": round(err_full, 6),
             "max_abs_err_holder": round(err_hold, 6),
@@ -508,14 +522,92 @@ def bench_attention_micro(lib: ctypes.CDLL) -> List[Dict]:
             f"[attn] {label:22s} B={B} T={T:4d} D={D:3d} | "
             f"SDPA={sdpa_us:7.2f} us | Shared={shared_us:7.2f} ({sdpa_us/shared_us:.2f}x) | "
             f"Holder={holder_us:7.2f} ({sdpa_us/holder_us:.2f}x, prn={pruned_pct:5.1f}%) | "
-            f"err={err_hold:.2e}"
+            f"box_v={box_viol} ovf={esc_overflow} err={err_hold:.2e}"
         )
-        del slab, q, k, v, ref, got_full, got_hold
+        del slab, q, k, v, ref, got_full, got_hold, k_bf16_f, k_min_ref, k_max_ref
         torch.cuda.empty_cache()
     return results
 
 
-def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
+def bench_vocab_horizon_micro(
+    vh: VocabHorizonGpu,
+    model,
+    real_hidden: torch.Tensor,
+) -> List[Dict]:
+    """Benchmark XENO-VOCAB-HORIZON (TILE=64) vs dense FP16 lm_head on real hidden states."""
+    device = real_hidden.device
+    n_tot = int(real_hidden.shape[0])
+    results: List[Dict] = []
+    ev0 = torch.cuda.Event(enable_timing=True)
+    ev1 = torch.cuda.Event(enable_timing=True)
+    warm, iters = 15, 80
+
+    with torch.no_grad():
+        # Exactness sweep across all collected real hidden states (in chunks of <= vh.max_batch).
+        matched = 0
+        out_id = torch.empty((vh.max_batch,), dtype=torch.int64, device=device)
+        for s in range(0, n_tot, vh.max_batch):
+            hc = real_hidden[s : s + vh.max_batch].contiguous()
+            b = int(hc.shape[0])
+            ref_id = torch.argmax(model.lm_head(hc), dim=-1)
+            vh.argmax_into(hc, out_id[:b])
+            torch.cuda.synchronize()
+            matched += int((ref_id == out_id[:b]).sum().item())
+
+        for B in (1, 8):
+            if B > n_tot or B > vh.max_batch:
+                continue
+            hb = real_hidden[:B].contiguous()
+            out_b = torch.empty((B,), dtype=torch.int64, device=device)
+
+            ref_b = torch.argmax(model.lm_head(hb), dim=-1)
+            vh.reset_stats()
+            vh.argmax_into(hb, out_b)
+            torch.cuda.synchronize()
+            exact_b = int((ref_b == out_b).sum().item())
+            pruned_pct = vh.pruned_pct()
+
+            for _ in range(warm):
+                _ = model.lm_head(hb).argmax(dim=-1)
+            torch.cuda.synchronize()
+            ev0.record()
+            for _ in range(iters):
+                _ = model.lm_head(hb).argmax(dim=-1)
+            ev1.record()
+            torch.cuda.synchronize()
+            dense_us = ev0.elapsed_time(ev1) * 1e3 / iters
+
+            for _ in range(warm):
+                vh.argmax_into(hb, out_b)
+            torch.cuda.synchronize()
+            ev0.record()
+            for _ in range(iters):
+                vh.argmax_into(hb, out_b)
+            ev1.record()
+            torch.cuda.synchronize()
+            vh_us = ev0.elapsed_time(ev1) * 1e3 / iters
+
+            row = {
+                "B": B,
+                "vocab": vh.V,
+                "dim": vh.D,
+                "dense_lmhead_us": round(dense_us, 2),
+                "vh_argmax_us": round(vh_us, 2),
+                "speedup_x": round(dense_us / vh_us, 3),
+                "vh_pruned_pct": pruned_pct,
+                "exact_match": f"{exact_b}/{B}",
+                "sweep_exact_match": f"{matched}/{n_tot}",
+            }
+            results.append(row)
+            print(
+                f"[vh-micro] B={B} V={vh.V} D={vh.D} | "
+                f"Dense={dense_us:7.2f} us | VH={vh_us:7.2f} us ({dense_us/vh_us:.2f}x) | "
+                f"prn={pruned_pct:5.1f}% | exact={exact_b}/{B} sweep={matched}/{n_tot}"
+            )
+    return results
+
+
+def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
@@ -549,6 +641,15 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
         "Graphs reduce GPU memory bandwidth pressure and launch overhead during "
         "long-context autoregressive LLM decoding on Tesla T4 GPUs. "
     ) * 200
+    vh_micro: List[Dict] = []
+    if vh is not None:
+        with torch.no_grad():
+            ids_vh = tok(prompt_txt, return_tensors="pt", truncation=True, max_length=64).input_ids.to(device)
+            h_real = model.model(input_ids=ids_vh, use_cache=False).last_hidden_state[0, -32:, :].contiguous()
+            vh_micro = bench_vocab_horizon_micro(vh, model, h_real)
+            del ids_vh, h_real
+            torch.cuda.empty_cache()
+
     results = []
     ev0 = torch.cuda.Event(enable_timing=True)
     ev1 = torch.cuda.Event(enable_timing=True)
@@ -581,7 +682,6 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
         base_tok_s = (B * (n_gen - 1)) / (base_ms * 1e-3)
         base_vram_mb = torch.cuda.max_memory_allocated() / 1048576.0
         base_seq = torch.cat(base_tokens, dim=1)
-        first_tok_ref = base_tokens[0].clone()
         del out_p, past
         torch.cuda.empty_cache()
 
@@ -638,6 +738,15 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
 
             return types.MethodType(_fwd, layers[layer_idx].self_attn)
 
+        def _decode_one_step_direct(tok_ids: torch.Tensor, pos_ids: torch.Tensor) -> torch.Tensor:
+            h = model.model.embed_tokens(tok_ids)
+            pos_emb = model.model.rotary_emb(h, pos_ids)
+            for layer in model.model.layers:
+                h = layer(h, position_embeddings=pos_emb, attention_mask=None)
+                if isinstance(h, tuple):
+                    h = h[0]
+            return model.model.norm(h)[:, -1, :].contiguous()
+
         for li, layer in enumerate(layers):
             orig_fwds[li] = layer.self_attn.forward
             layer.self_attn.forward = _make_patched(li)
@@ -665,7 +774,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 ev0.record()
                 for step in range(n_gen - 1):
                     pos_d = torch.full((B, 1), actual_prompt + step, dtype=torch.long, device=device)
-                    h_d = model.model(input_ids=next_tok, position_ids=pos_d, use_cache=False).last_hidden_state[:, -1, :].contiguous()
+                    h_d = _decode_one_step_direct(next_tok, pos_d)
                     if vh is not None:
                         vh.argmax_into(h_d, out_id)
                         next_tok = out_id.unsqueeze(1).clone()
@@ -690,7 +799,6 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
             graph_speedup_x = None
             graph_exact_match = None
             graph_vram_mb = None
-            graph_holder_pruned_pct = None
             graph_vh_pruned_pct = None
             graph_error = None
             used_kv_bytes = sum(s.used_kv_bytes() for s in slabs.values())
@@ -701,7 +809,13 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 torch.cuda.empty_cache()
                 with torch.no_grad():
                     pos_p = torch.arange(actual_prompt, device=device).unsqueeze(0).expand(B, -1)
-                    _ = model.model(input_ids=input_ids, position_ids=pos_p, use_cache=False)
+                    h_pg = model.model(input_ids=input_ids, position_ids=pos_p, use_cache=False).last_hidden_state[:, -1, :].contiguous()
+                    out_id_pg = torch.empty((B,), dtype=torch.int64, device=device)
+                    if vh is not None:
+                        vh.argmax_into(h_pg, out_id_pg)
+                        first_tok_xeno = out_id_pg.unsqueeze(1).clone()
+                    else:
+                        first_tok_xeno = model.lm_head(h_pg).argmax(dim=-1, keepdim=True)
                 torch.cuda.synchronize()
 
                 # Snapshot exact post-prefill escape counts & partial last page boxes.
@@ -711,7 +825,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 snap_klo = {li: s.k_lo[:, page_snap:, :].clone() for li, s in slabs.items()}
                 snap_khi = {li: s.k_hi[:, page_snap:, :].clone() for li, s in slabs.items()}
 
-                static_tok = first_tok_ref.clone()
+                static_tok = first_tok_xeno.clone()
                 static_pos = torch.full((B, 1), actual_prompt, dtype=torch.long, device=device)
                 static_cur_seq = torch.full((1,), actual_prompt, dtype=torch.int32, device=device)
                 static_out_id = torch.empty((B,), dtype=torch.int64, device=device)
@@ -722,7 +836,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                         s.v_ec.copy_(snap_vec[li])
                         s.k_lo[:, page_snap:, :].copy_(snap_klo[li])
                         s.k_hi[:, page_snap:, :].copy_(snap_khi[li])
-                    static_tok.copy_(first_tok_ref)
+                    static_tok.copy_(first_tok_xeno)
                     static_pos.fill_(actual_prompt)
                     static_cur_seq.fill_(actual_prompt)
 
@@ -730,7 +844,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 track_holder[0] = False
 
                 def _graph_step() -> None:
-                    h_d = model.model(input_ids=static_tok, position_ids=static_pos, use_cache=False).last_hidden_state[:, -1, :].contiguous()
+                    h_d = _decode_one_step_direct(static_tok, static_pos)
                     if vh is not None:
                         vh.argmax_into(h_d, static_out_id, stream_ptr=_cur_stream_ptr())
                     else:
@@ -758,7 +872,7 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 if vh is not None:
                     vh.reset_stats()
                 graph_tokens = torch.empty((B, n_gen), dtype=torch.long, device=device)
-                graph_tokens[:, 0:1].copy_(first_tok_ref)
+                graph_tokens[:, 0:1].copy_(first_tok_xeno)
                 torch.cuda.reset_peak_memory_stats()
                 torch.cuda.synchronize()
                 ev0.record()
@@ -777,8 +891,6 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
                 graph_exact_match = f"{g_matched}/{total_gen}"
                 graph_vram_mb = round(torch.cuda.max_memory_allocated() / 1048576.0, 1)
                 graph_vh_pruned_pct = vh.pruned_pct() if vh is not None else 0.0
-                # Re-run 1 quick untracked stats check? Keep honest: eager tracks Holder %.
-                graph_holder_pruned_pct = eager_holder_pruned_pct
                 total_seq_len = actual_prompt + n_gen - 1
                 used_kv_bytes = sum(s.used_kv_bytes(seq_len=total_seq_len) for s in slabs.values())
                 box_kv_bytes = sum(s.box_bytes(seq_len=total_seq_len) for s in slabs.values())
@@ -833,19 +945,20 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> List[Dict]:
     if vh is not None:
         del vh
         torch.cuda.empty_cache()
-    return results
+    return results, vh_micro
 
 
 def main() -> None:
     lib = build_and_load_bridge()
     attn = bench_attention_micro(lib)
-    e2e = bench_e2e_qwen_tok_s(lib)
+    e2e, vh_micro = bench_e2e_qwen_tok_s(lib)
     out = {
         "gpu": torch.cuda.get_device_name(0),
         "compute_cap": ".".join(str(x) for x in torch.cuda.get_device_capability(0)),
         "torch": torch.__version__,
         "stack": "shared_gqa_vec + holder_kv_p16 + vocab_horizon_t64 + cuda_graph",
         "attention_micro_vs_sdpa": attn,
+        "vocab_horizon_micro_vs_dense": vh_micro,
         "e2e_qwen25_05b_tok_s_vs_sdpa": e2e,
     }
     OUT_JSON.write_text(json.dumps(out, indent=2) + "\n")
