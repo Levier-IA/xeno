@@ -10,7 +10,7 @@
  *        benchmarks/xeno_zipkv_cuda_bridge.cu -o /tmp/libxeno_zipkv_cuda.so
  *
  * Constraints: bounded cudaMalloc only, zero cudaHostRegisterMapped.
- * STATUS: unverified_no_gpu (authored on CPU-only VM; run on Colab T4).
+ * STATUS: verified_t4_sm75 (Tesla T4, PyTorch 2.14.1+cu130, receipt docs/data/t4_breakthrough_receipt_2026_12_26.json, sha256 38ed45a6242814056b9ae36e13a13597d4dd6ac18702e1d3041bca3022b3f880): Qwen2.5-0.5B E2E 1.039x-1.203x vs FP16 SDPA (64/64 & 384/384 exact greedy match, 0.751x KV, -132/-258 MB peak VRAM); micro 1.80x-2.60x on Qwen2.5-0.5B B=1, 0.35x-0.75x on batched/Llama-8B-GQA (per-Hq KV load boundary).
  *
  * SPDX-License-Identifier: MIT
  */
