@@ -157,11 +157,29 @@ Séparation stricte : les chemins sans perte (`SplitZip-12b`, `xeno_deltanet_cud
 - **`xeno_spear_kv_tier_score(attn, recency)`** : `attn * exp(sqrt(|recency|))` pour placement **HBM ↔ RAM ↔ SSD** sans perte (lossy uniquement si éviction top-M opt-in).
 - **`xeno_cuda_learned_cdf_lookup_u32`** : lookup CDF exact borné (`0` mismatch garanti vs binary search) pour tables triées DRAM/GPU (`d_esc_pos`, `.xnt`).
 
-### B. Noyaux GPU **opt-in bounded-lossy** (`unverified_no_gpu`)
-- **`xeno_cuda_q4_spear_gemv_f16`** & **`xeno_cuda_q4_spear_swiglu_gemv_f16`** : poids cubiques non linéaires SuperSpear **sans LUT** (`4.25 bits/w`, `G=64`, `3.76×` moins de bande passante vs FP16), `SwiGLU` fusionné en 1 seul kernel (`silu_alg` optionnel).
-- **`xeno_cuda_mla_q4_spear_append` / `attend_splitk_f32`** : `c_KV` DeepSeek-V4.1 compressé à **`272 B/tok`** (`0.266×` vs `1,024 B` BF16 ; combiné `c_KV+k_pe` **`400 B/tok` = `0.347×`**) avec `G_TILE=8` partagé + support `d_active_tokens` pour éviction opt-in SPEAR.
+### B. Noyaux GPU **opt-in bounded-lossy** (**`verified_t4_sm75`**, Receipt `(7)` `367c188`, `22/22` PASS · `gb10_sm121`: `unverified_no_gpu`)
+- **`xeno_cuda_q4_spear_gemv_f16`** & **`xeno_cuda_q4_spear_swiglu_gemv_f16`** : poids cubiques non linéaires SuperSpear **sans LUT** (`4.25 bits/w`, `G=64`, `c1=c3=0.5`, `3.76×` moins de BP vs FP16), `SwiGLU` fusionné en 1 kernel.
+- **`xeno_cuda_mla_q4_spear_append` / `attend_splitk_f32`** : `c_KV` DeepSeek-V4.1 compressé à **`272 B/tok`** (`0.2656×` vs `1,024 B` BF16 ; combiné `c_KV+k_pe` **`400 B/tok` = `0.3472×`**), `G_TILE=8` partagé + support `d_active_tokens` pour éviction opt-in SPEAR.
 - **`xeno_cuda_deltanet_verify_chunk_bf16state`** : état récurrent `S_h` stocké en `BF16` (`2.0 → 1.0 MiB/couche`, `2×` moins de trafic HBM), calcul interne en registres `FP32`.
-- **Benchmark E2E opt-in** : [`benchmarks/bench_t4_maxspeed_e2e.py`](../benchmarks/bench_t4_maxspeed_e2e.py) (W4A16 + fused SwiGLU + ZipKV lossless + `CUDAGraph` vs FP16 SDPA, rapporte `tok/s`, `VRAM`, `first_step_logit_cosine`, `greedy_token_agreement_pct`).
+- **Règle de dispatch batch mesurée** : activer **W4A16** pour **`B ∈ {1, 2}`** (`152.14 tok/s`, **`4.225×`** vs SDPA) et basculer sur **v4 lossless cuBLAS** pour **`B >= 4`** (`785.07 tok/s`, **`2.745×`** vs `495.29 tok/s` W4A16 à `B=8`).
+
+| Workload (`Tesla T4 sm_75`, Receipt `(7)` `367c188`) | Baseline (`us`) | MAX-SPEED (`us`) | Speedup (`×`) | Qualité / Ratio |
+|---|---:|---:|---:|---|
+| `Q4-SPEAR GEMV 4K×4K, B=1` | `617.335` | **`198.930`** | **`3.103×`** (`168.7 GB/s`) | `cos = 0.995754` |
+| `Q4-SPEAR GEMV 4K×4K, B=8` | `910.426` | `1155.072` | `0.788×` *(cuBLAS à `B>=4`)* | `cos = 0.995643` |
+| `Fused Q4 SwiGLU 4864×896, B=1` | `252.186` | **`88.065`** | **`2.864×`** (`198.0 GB/s`) | `cos = 0.991077` |
+| `MLA Q4 c_KV (Hq=32, T=4K)` | `1894.675` (Q4 full) | **`1004.192`** (`evict50`) | **`1.887×`** | `0.2656× / 0.3472×`, `cos = 0.996549` |
+| `MLA Q4 c_KV (Hq=32, T=16K)` | `12843.021` (Q4 full) | **`6435.292`** (`evict50`) | **`1.996×`** | `0.2656× / 0.3472×`, `cos = 0.998018` |
+| `MLA Q4 c_KV (Hq=128, T=4K)` | `12751.708` (Q4 full) | **`6389.329`** (`evict50`) | **`1.996×`** | `0.2656× / 0.3472×`, `cos = 0.996969` |
+| `DeltaNet BF16-state K=1/4/8/16` | `21.3 / 35.7 / 55.9 / 99.9` (FP32 fused) | **`14.0 / 21.7 / 32.2 / 54.1`** | **`1.53×–1.85×`** (`6.35×` vs seq `K=16`) | `1.0 MiB`, `cos = 0.999988–0.999991` |
+| **`Learned CDF u32 (262K keys)`** | `33.449` (`bsearch`) | **`10.587`** | **`3.160×`** | **`0` mismatches (100 % exact)** |
+
+| E2E `Qwen2.5-0.5B-Instruct` MAX-SPEED Graph (`weight_ratio=0.2656`) | SDPA (`tok/s`) | **MAX-SPEED (`tok/s`, `×`)** | `logit_cos` (step 0) | Greedy Agree | VRAM Saved |
+|---|---:|---:|---:|---:|---:|
+| `B=1, P=512, +63` | `36.01` | **`152.14`** (**`4.225×`**) | `0.968193` | **`100.0%`** | `-120.3 MB` |
+| `B=1, P=2048, +63` | `37.67` | **`137.99`** (**`3.663×`**) | `0.969439` | **`100.0%`** | `-566.2 MB` |
+| `B=1, P=4096, +63` | `29.31` | **`120.36`** (**`4.107×`**) | `0.976275` | **`100.0%`** | `-1,153.1 MB` |
+| `B=8, P=512, +47` | `285.80` | `495.29` (`1.733×` vs `785.07` v4) | `0.968684` | **`100.0%`** | `-1,157.4 MB` |
 
 ```bash
 # Build & bench standalone (ARCH=sm_75 sur T4 ou ARCH=sm_121 sur DGX Spark GB10)
@@ -170,4 +188,4 @@ make -C core/cuda ARCH=sm_75 libxeno_maxspeed_cuda.so bench_maxspeed_cuda
 python3 benchmarks/bench_t4_maxspeed_e2e.py
 ```
 
-*Statut : parité CPU C99/NumPy vérifiée ([`tests/test_maxspeed_ref.py`](../tests/test_maxspeed_ref.py)) ; exécution GPU **`unverified_no_gpu`** en attente de `Cell 4d` Colab T4 ou GB10.*
+*Statut : **`verified_t4_sm75`** (`367c188`, `22/22` PASS, `sha256: 19c606932aa69309d794ca6984fc779403cc61e70a82f36fbd84ae5033418862`) ; **`gb10_sm121`** reste **`unverified_no_gpu`**.*

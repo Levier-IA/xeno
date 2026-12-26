@@ -5,10 +5,23 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * STATUS: unverified_no_gpu
- *   - Target architectures: sm_75 (Tesla T4) and sm_121 (DGX Spark GB10).
- *   - Authored on a CPU-only environment; compile and verify via
- *     notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4d) or:
+ * STATUS:
+ *   - t4_sm75: verified_t4_sm75 (Tesla T4, driver 580.82.07, 15360 MiB, cc=7.5,
+ *     git_sha 367c18802a001aa368fc596239a87e719787a700, 22/22 PASS,
+ *     receipt docs/data/t4_breakthrough_receipt_2026_12_26.json,
+ *     sha256 19c606932aa69309d794ca6984fc779403cc61e70a82f36fbd84ae5033418862):
+ *     W4A16 GEMV 4Kx4K B=1 198.93 us (3.103x, cos=0.9958), B=8 1155.07 us
+ *     (0.788x vs dense, cos=0.9956 — use cuBLAS FP16 for B>=4),
+ *     Fused SwiGLU 4864x896 B=1 88.07 us (2.864x, cos=0.9911);
+ *     MLA Q4 c_KV 0.2656x / 0.3472x comb. (cos=0.9965-0.9980, evict50 1.887x-1.996x);
+ *     DeltaNet BF16-state (1.0 MiB) K=1/4/8/16: 13.97/21.71/32.17/54.13 us
+ *     (1.525x-1.846x vs FP32 fused, 1.525x-6.351x vs seq, cos=0.999988-0.999991);
+ *     Learned CDF u32 (262K keys) 10.59 vs 33.45 us (3.160x, 0 mismatches);
+ *     E2E Qwen2.5-0.5B Graph 152.14 / 137.99 / 120.36 / 495.29 tok/s
+ *     (4.225x / 3.663x / 4.107x / 1.733x vs FP16 SDPA, 100.0% greedy agree,
+ *     logit_cos 0.968-0.976, -120.3 to -1157.4 MB peak VRAM).
+ *   - gb10_sm121: unverified_no_gpu
+ *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4d) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_MAXSPEED_CUDA_MAIN -Icore \
  *            core/cuda/xeno_maxspeed_cuda.cu -o /tmp/bench_maxspeed_t4
  *

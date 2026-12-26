@@ -101,11 +101,24 @@
 | `32, 16384, 64` | `0.75041 / 0.77814` | `true / false / 0` | `13016.437` | **`12879.462`** (**`1.0106×`**, **`0.0`**) | `13156.347` (`0.0%`, **`0.0`**) |
 | `128, 4096, 32` | `0.75042 / 0.77815` | `true / false / 0` | `12820.785` | **`12626.968`** (**`1.0153×`**, **`0.0`**) | `12993.725` (`0.0%`, **`0.0`**) |
 
-- **Honest boundaries (Receipt `(6)`):**
+#### D.6 Opt-In MAX-SPEED SuperSpear CUDA & E2E — Receipt `(7)` (`367c188`, `22/22` PASS, `sha256: 19c606932aa69309d794ca6984fc779403cc61e70a82f36fbd84ae5033418862`)
+| Kernel / Config (`core/cuda/xeno_maxspeed_cuda.cu` + `bench_t4_maxspeed_e2e.py`) | Baseline | MAX-SPEED | Speedup (`×`) | Quality / Footprint |
+|---|---:|---:|---:|---|
+| `Q4-SPEAR GEMV 4K×4K, B=1` | `617.335 us` | **`198.930 us`** | **`3.103×`** | `cos=0.9958`, `168.7 GB/s` |
+| `Q4-SPEAR GEMV 4K×4K, B=8` | `910.426 us` | `1155.072 us` | `0.788×` | `cos=0.9956` *(cuBLAS at `B>=4`)* |
+| `Fused Q4 SwiGLU 4864×896, B=1` | `252.186 us` | **`88.065 us`** | **`2.864×`** | `cos=0.9911`, `198.0 GB/s` |
+| `MLA Q4 c_KV` (`Hq=32/128, T=4K/16K`, `evict50`) | `1895/12843/12752 us` | **`1004/6435/6389 us`** | **`1.887×–1.996×`** | `0.2656× / 0.3472×`, `cos=0.9965–0.9980` |
+| `DeltaNet BF16-state` (`K=1/4/8/16`) | `21.3/35.7/55.9/99.9 us` | **`14.0/21.7/32.2/54.1 us`** | **`1.53×–1.85×`** (`6.35×` vs seq) | `1.0 MiB`, `cos=0.999988–0.999991` |
+| **`Learned CDF u32` (`262K` keys)** | `33.449 us` | **`10.587 us`** | **`3.160×`** | **`0` mismatches (100% exact)** |
+| `E2E Qwen2.5-0.5B B=1 P=512/2K/4K` | `36.01/37.67/29.31` | **`152.14/137.99/120.36 tok/s`** | **`4.225×/3.663×/4.107×`** | `100.0%` greedy agree, `logit_cos=0.968–0.976` |
+| `E2E Qwen2.5-0.5B B=8 P=512` | `285.80` | `495.29 tok/s` | `1.733×` *(v4: `785.07`)* | `100.0%` greedy agree, `-1,157.4 MB` |
+
+- **Honest boundaries (Receipts `(6)` & `(7)`):**
   1. **1-stage L2-ball `Vocab-Horizon`:** prunes only `1.60%–1.63%` on `Qwen2.5-0.5B` (`0.744×` `B=1`, `0.096×` `B=8` vs cuBLAS FP16); v4 auto-gates it off (`vh_active: false`), unlocking **`785.07 tok/s`** at `B=8` (vs `311.06 tok/s` in v3).
   2. **`per_hq_vec` vs `shared`:** vectorized per-`Hq` Split-K beat `shared` across **all 7** T4 micro geometries (incl. `Llama-8B-GQA 4K` `218.63` vs `482.09 us`, **`1.096×`** vs SDPA, and `Qwen2.5-0.5B 4K` **`3.460×`**). Batched `Llama-8B-GQA B=4 T=4096` remains `0.620×` vs Flash/cuDNN FP16 SDPA.
   3. **Pruning on isotropic data:** both `Holder-KV` (`cutoff=20.0`) and MLA `576-d` box pruning (`cutoff=14.0` on isotropic test data) prune `0.0%` while maintaining `box_violations = 0`.
-- **Status:** v1, v2, Full-Stack v3/v4, `xeno_deltanet_cuda.cu`, and `xeno_mla_zipkv_cuda.cu` are **`verified_t4_sm75`**; `GB10 sm_121` remains honestly tagged **`unverified_no_gpu`**.
+  4. **Q4-SPEAR batch crossover:** W4A16 shines at `B=1` (**`4.225×`** E2E, `3.103×` GEMV) while `B=8` GEMV drops to `0.788×` vs dense (`495.29` vs `785.07 tok/s` v4 cuBLAS); dispatch W4A16 at `B<=2` and cuBLAS FP16 at `B>=4`.
+- **Status:** v1, v2, Full-Stack v3/v4, `xeno_deltanet_cuda.cu`, `xeno_mla_zipkv_cuda.cu`, and `xeno_maxspeed_cuda.cu` are **`verified_t4_sm75`**; `GB10 sm_121` remains honestly tagged **`unverified_no_gpu`**.
 
 ## 3. Verification Matrix
 - **GCC 13.3 `-O3 -mavx2 -mfma -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG`**: `tests/test_zipkv.c` PASS, `tests/test_deltanet.c` PASS.
